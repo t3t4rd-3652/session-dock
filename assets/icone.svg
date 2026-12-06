@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Source lisible de l'icône ; l'ICO et le PNG sont rendus par scripts/generer-icone.py -->
+  <defs><linearGradient id="f" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#C2623A"/><stop offset="1" stop-color="#7A2E18"/></linearGradient></defs>
+  <rect x="8.0" y="8.0" width="240.0" height="240.0" rx="56.0" fill="url(#f)"/>
+  <rect x="40.0" y="50.0" width="176.0" height="128.0" rx="34.0" fill="#FFFFFF"/>
+  <polygon points="70.0,170.0 118.0,170.0 62.0,214.0" fill="#FFFFFF"/>
+  <polyline points="82.0,88.0 122.0,114.0 82.0,140.0" fill="none" stroke="#8D3E22" stroke-width="19.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="132.0" y="128.0" width="46.0" height="18.0" rx="9.0" fill="#8D3E22"/>
+</svg>

@@ -1,0 +1,341 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+//! Session Dock : retrouver, rouvrir et reprendre les conversations Claude Code dans VS Code.
+//!
+//! Sans sous-commande : interface graphique. Sous-commandes (scripts, essais d'intégration) :
+//! `liste`, `fenetres`, `reprendre <uuid> [--dossier D]`, `ouvrir <dossier>`, `fermer <pid_hote>`,
+//! `exporter`, `version`. Les sorties n'affichent ni titre ni message de conversation.
+//!
+//! Exécutable « fenêtré » (sous-système Windows) : aucune console ne s'ouvre au lancement de l'interface.
+//! La ligne de commande s'attache à la console du terminal parent (voir `attacher_console`) ; une sortie
+//! redirigée (tube, fichier) est écrite telle quelle.
+
+use serde_json::json;
+use session_dock::config::Reglage;
+use session_dock::decouverte::Vue;
+use session_dock::moteur::{self, Moteur};
+use session_dock::reprise::Issue;
+use session_dock::ui::{self, OptionsUi};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const AIDE: &str = "session-dock [options] [commande]
+
+Commandes :
+  (aucune)                      interface graphique
+  liste [--json]                projets et sessions (identifiants, états ; ni titre ni message)
+  fenetres [--json]             fenêtres VS Code, verdict de repos, décision de fermeture
+  reprendre <uuid> [--dossier D] [--json]
+  ouvrir <dossier>
+  fermer <pid_hote>             demande de fermeture au compagnon (fenêtre au repos seulement)
+  exporter                      copie lisible du catalogue
+  version
+
+Options :
+  --donnees DIR        catalogue et journal (défaut %LOCALAPPDATA%\\session-dock\\donnees)
+  --racine-claude DIR  ~/.claude (lecture seule)
+  --compagnon DIR      dossier d'échange du compagnon
+  --logs-vscode DIR    journaux de VS Code (défaut : <user-data-dir>\\logs ou %APPDATA%\\Code\\logs)
+  --code-exe EXE       Code.exe
+  --code-arg ARG       argument ajouté à chaque appel de Code.exe (répétable ; instance isolée)
+  --theme clair|sombre|systeme   --palette cuivre|cobalt|jardin|graphite
+  --reduit                       démarre caché, icône seule dans la zone de notification
+  --tout-afficher   --filtre TEXTE
+  --capture FICHIER.png --taille LxH    (capture de la fenêtre, puis fermeture)
+  --reglages-ouverts   --cle-demarrage BASE    (captures : menu ouvert ; clé HKCU\\BASE\\Run de test)
+";
+
+/// Ligne de commande d'un exe fenêtré : si la sortie standard n'est pas déjà redirigée (tube, fichier),
+/// s'attache à la console du processus parent (terminal) pour que `println!` y écrive. Sans console
+/// parente : rien (sortie perdue, code de sortie inchangé).
+#[cfg(windows)]
+fn attacher_console() {
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY : appels sans pointeur ; un handle nul ou invalide signifie « aucune sortie héritée ».
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || h as isize == -1 {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attacher_console() {}
+
+struct Args {
+    reglage: Reglage,
+    ui: OptionsUi,
+    commande: Vec<String>,
+    json: bool,
+    dossier: Option<String>,
+}
+
+fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut a = Args {
+        reglage: Reglage::default(),
+        ui: OptionsUi::default(),
+        commande: Vec::new(),
+        json: false,
+        dossier: None,
+    };
+    let valeur = |it: &mut dyn Iterator<Item = String>, o: &str| {
+        it.next()
+            .ok_or_else(|| format!("valeur attendue après {o}"))
+    };
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--donnees" => a.reglage.donnees = Some(PathBuf::from(valeur(&mut it, &x)?)),
+            "--racine-claude" => {
+                a.reglage.racine_claude = Some(PathBuf::from(valeur(&mut it, &x)?))
+            }
+            "--compagnon" => {
+                a.reglage.dossier_compagnon = Some(PathBuf::from(valeur(&mut it, &x)?))
+            }
+            "--logs-vscode" => a.reglage.logs_vscode = Some(PathBuf::from(valeur(&mut it, &x)?)),
+            "--code-exe" => a.reglage.code_exe = Some(PathBuf::from(valeur(&mut it, &x)?)),
+            "--code-arg" => a.reglage.code_args.push(valeur(&mut it, &x)?),
+            "--theme" => {
+                let t = valeur(&mut it, &x)?;
+                if !["clair", "sombre", "systeme"].contains(&t.as_str()) {
+                    return Err(format!("thème inconnu : {t}"));
+                }
+                a.ui.theme = Some(t);
+            }
+            "--palette" => {
+                let f = valeur(&mut it, &x)?;
+                if !["cuivre", "cobalt", "jardin", "graphite"].contains(&f.as_str()) {
+                    return Err(format!("palette inconnue : {f}"));
+                }
+                a.ui.palette = Some(f);
+            }
+            "--tout-afficher" => a.ui.tout_afficher = true,
+            "--reduit" => a.ui.reduit = true,
+            "--reglages-ouverts" => a.ui.reglages_ouverts = true,
+            "--cle-demarrage" => a.ui.cle_demarrage = Some(valeur(&mut it, &x)?),
+            "--filtre" => a.ui.filtre = Some(valeur(&mut it, &x)?),
+            "--capture" => a.ui.capture = Some(PathBuf::from(valeur(&mut it, &x)?)),
+            "--taille" => {
+                let t = valeur(&mut it, &x)?;
+                let (l, h) = t.split_once('x').ok_or("taille attendue : LxH")?;
+                a.ui.taille = Some((
+                    l.parse().map_err(|_| "largeur invalide")?,
+                    h.parse().map_err(|_| "hauteur invalide")?,
+                ));
+            }
+            "--json" => a.json = true,
+            "--dossier" => a.dossier = Some(valeur(&mut it, &x)?),
+            "-h" | "--help" | "aide" => a.commande = vec!["aide".into()],
+            _ if x.starts_with("--") => return Err(format!("option inconnue : {x}")),
+            _ => a.commande.push(x),
+        }
+    }
+    Ok(a)
+}
+
+fn liste(v: &Vue, json: bool, tout: bool) {
+    if json {
+        let projets: Vec<_> = v
+            .projets
+            .iter()
+            .filter(|p| tout || !p.masque_par_defaut)
+            .map(|p| {
+                json!({
+                    "dossier": p.p.dossier, "hote": p.p.hote, "presence": format!("{:?}", p.presence),
+                    "fenetre": p.fenetre.and_then(|i| v.fenetres.get(i)).map(|f| json!({"pid_hote": f.pid_hote, "window_id": f.window_id})),
+                    "sessions": p.sessions.iter().filter(|s| tout || !s.masquee_par_defaut).map(|s| json!({
+                        "session_id": s.s.session_id, "etat": s.s.etat.libelle(), "statut": s.s.statut,
+                        "origine": s.s.origine, "jours_avant_effacement": s.jours_restants, "alerte": s.alerte,
+                        "a_un_titre": s.s.titre.is_some(), "format_non_reconnu": s.s.format_non_reconnu,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json!({"compteurs": format!("{:?}", v.compteurs), "avertissements": v.avertissements, "projets": projets})).unwrap_or_default());
+        return;
+    }
+    let c = &v.compteurs;
+    println!(
+        "ouvertes {} · fermées {} · effacées {} · effacées bientôt {} · fenêtres {}",
+        c.ouvertes, c.fermees, c.effacees, c.effacees_bientot, c.fenetres
+    );
+    for a in &v.avertissements {
+        println!("! {a}");
+    }
+    for p in v.projets.iter().filter(|p| tout || !p.masque_par_defaut) {
+        println!("{} [{}] {:?}", p.p.dossier, p.p.hote, p.presence);
+        for s in p.sessions.iter().filter(|s| tout || !s.masquee_par_defaut) {
+            println!(
+                "  {} {} {} {}",
+                s.s.session_id,
+                s.s.etat.libelle(),
+                s.s.statut.clone().unwrap_or_default(),
+                s.jours_restants
+                    .map(|j| format!("effacement dans {j} j"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+}
+
+fn principal() -> Result<ExitCode, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // avant toute sortie, y compris les erreurs d'options (`erreur : …`)
+    if !args.is_empty() {
+        attacher_console();
+    }
+    let a = analyser(args.into_iter())?;
+    let cmd: Vec<&str> = a.commande.iter().map(String::as_str).collect();
+    if cmd.is_empty() {
+        return ui::lancer(a.reglage.resoudre(), a.ui).map(|_| ExitCode::SUCCESS);
+    }
+    let sources = a.reglage.resoudre();
+    match cmd.as_slice() {
+        ["aide"] => {
+            print!("{AIDE}");
+            Ok(ExitCode::SUCCESS)
+        }
+        ["version"] => {
+            println!(
+                "session-dock {} ({})",
+                session_dock::version(),
+                session_dock::formats_claude::MATRICE_VERSIONS
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        ["liste"] => {
+            let mut m = Moteur::ouvrir(sources);
+            let v = m.actualiser(&mut |_, _| {});
+            liste(&v, a.json, a.ui.tout_afficher);
+            Ok(ExitCode::SUCCESS)
+        }
+        ["fenetres"] => {
+            let mut m = Moteur::ouvrir(sources);
+            let v = m.actualiser(&mut |_, _| {});
+            for f in &v.fenetres {
+                let d = match &f.decision {
+                    Ok(_) => "fermeture possible".to_string(),
+                    Err(r) => format!(
+                        "refus : {}",
+                        r.iter()
+                            .map(|x| x.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ; ")
+                    ),
+                };
+                println!(
+                    "hôte {} fenêtre {:?} verdict {} dossiers({}) {:?} sessions {} — {d}",
+                    f.pid_hote,
+                    f.window_id,
+                    f.verdict().libelle(),
+                    f.source_dossiers,
+                    f.dossiers,
+                    f.sessions.len()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ["reprendre", id] => {
+            let mut m = Moteur::ouvrir(sources.clone());
+            let _ = m.actualiser(&mut |_, _| {});
+            let dossier = match &a.dossier {
+                Some(d) => d.clone(),
+                None => m
+                    .catalogue
+                    .session(id)
+                    .and_then(|(p, s)| s.cwd.clone().or_else(|| Some(p.dossier.clone())))
+                    .ok_or_else(|| {
+                        format!("session {id} absente du catalogue (donner --dossier)")
+                    })?,
+            };
+            let r = moteur::reprendre(
+                &sources,
+                id,
+                &dossier,
+                m.catalogue.reglages.delais_reprise(),
+            );
+            m.noter_reprise(&r);
+            if a.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "session_id": r.session_id, "dossier": r.dossier, "branche": r.branche.map(|b| b.code()),
+                        "issue": r.issue.code(), "message": r.message(), "window_id": r.window_id,
+                        "pid_hote": r.pid_hote, "pid_claude": r.pid_claude, "duree_ms": r.duree_ms, "etapes": r.etapes,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                for e in &r.etapes {
+                    println!("  {e}");
+                }
+                println!(
+                    "{} [{}]",
+                    r.message(),
+                    r.branche.map(|b| b.code()).unwrap_or("-")
+                );
+            }
+            Ok(if matches!(r.issue, Issue::Verifiee | Issue::DejaOuverte) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        ["ouvrir", d] => match moteur::ouvrir(&sources, d) {
+            Ok(m) => {
+                println!("{m}");
+                let j = session_dock::journal::Journal::nouveau(&sources.donnees);
+                let mut e = session_dock::journal::Entree::nouvelle("ouvrir", "ouvert");
+                e.dossier = Some(session_dock::chemins::normaliser(d));
+                let _ = j.ecrire(&e);
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(m) => {
+                eprintln!("refus : {m}");
+                Ok(ExitCode::from(1))
+            }
+        },
+        ["fermer", pid] => {
+            let pid: u32 = pid.parse().map_err(|_| "PID d'hôte attendu")?;
+            let m = std::sync::Mutex::new(Moteur::ouvrir(sources));
+            let issue = moteur::fermer(&m, pid);
+            println!("{}", issue.message());
+            Ok(
+                if matches!(
+                    issue,
+                    session_dock::fermeture::IssueFermeture::Confirmee { .. }
+                ) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                },
+            )
+        }
+        ["exporter"] => {
+            let mut m = Moteur::ouvrir(sources);
+            let _ = m.actualiser(&mut |_, _| {});
+            let h = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+            let f = m
+                .magasin
+                .exporter(&m.catalogue, &h)
+                .map_err(|e| e.to_string())?;
+            println!("{}", f.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(format!(
+            "commande inconnue : {}\n\n{AIDE}",
+            a.commande.join(" ")
+        )),
+    }
+}
+
+fn main() -> ExitCode {
+    match principal() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            ExitCode::from(2)
+        }
+    }
+}

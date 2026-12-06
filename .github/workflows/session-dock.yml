@@ -1,0 +1,44 @@
+# Session Dock (Rust + egui): format, clippy, tests, release build, exe as an artifact.
+name: session-dock
+on:
+  push:
+    paths: ['src/**', 'tests/**', 'assets/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/session-dock.yml']
+  pull_request:
+    paths: ['src/**', 'tests/**', 'assets/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/session-dock.yml']
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  session-dock:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: rustfmt and clippy
+        run: rustup component add rustfmt clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Tests
+        run: cargo test --all-features --locked
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-dock-exe
+          path: target/release/session-dock.exe
+          retention-days: 30

@@ -1,0 +1,13 @@
+# Build Rust
+target/
+# Journaux locaux
+*.log
+
+# Données locales de Session Dock (catalogue, journal), hors git
+donnees/
+
+# Paquets et exécutables téléchargés ou construits localement (installateur, npm run package)
+dist/
+
+# Jeu de démonstration (scripts/jeu-demo.py)
+demo/

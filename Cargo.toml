@@ -1,0 +1,59 @@
+[package]
+name = "session-dock"
+version = "0.2.0"
+edition = "2024"
+publish = false
+description = "Windows launcher to find, reopen and resume Claude Code conversations in VS Code"
+authors = ["t3t4rd-3652"]
+license = "MIT"
+repository = "https://github.com/t3t4rd-3652/session-dock"
+build = "build.rs"
+
+[lib]
+name = "session_dock"
+path = "src/lib.rs"
+
+[[bin]]
+name = "session-dock"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
+# Polices d'émojis monochromes : ●, ○, ★, ⚠, flèches… (absents de la police par défaut)
+egui = { version = "=0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4"] }
+unicode-normalization = "0.1"
+png = "0.18"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+# Icône de la zone de notification (menu Ouvrir / Quitter)
+tray-icon = { version = "0.28", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+# Icône, nom, version et éditeur inscrits dans l'exe (ressource Windows, compilée par rc.exe du SDK)
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+panic = "unwind"

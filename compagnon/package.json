@@ -1,0 +1,49 @@
+{
+  "name": "session-dock-companion",
+  "displayName": "Session Dock Companion",
+  "description": "Publie l'état de repos de la fenêtre VS Code et la ferme sur demande vérifiée de Session Dock (aucun réseau, aucune télémétrie).",
+  "version": "0.1.0",
+  "publisher": "t3t4rd",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/t3t4rd-3652/session-dock.git"
+  },
+  "engines": {
+    "vscode": "^1.93.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/src/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
+  "contributes": {},
+  "scripts": {
+    "compile": "tsc -p ./",
+    "test": "npm run compile && npm run test:unit",
+    "test:unit": "mocha --ui bdd --timeout 20000 \"out/test/unit/**/*.test.js\"",
+    "test:integration": "npm run compile && node out/test/integration/session-dock-test.js",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/mocha": "10.0.10",
+    "@types/node": "24.19.4",
+    "@types/vscode": "1.93.0",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "mocha": "11.8.0",
+    "typescript": "5.9.3"
+  }
+}

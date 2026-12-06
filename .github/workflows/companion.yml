@@ -1,0 +1,53 @@
+# Session Dock Companion (VS Code extension, compagnon/): unit tests, integration tests in a downloaded
+# and isolated VS Code, .vsix package.
+name: companion
+on:
+  push:
+    paths: ['compagnon/**', '.github/workflows/companion.yml']
+  pull_request:
+    paths: ['compagnon/**', '.github/workflows/companion.yml']
+  workflow_dispatch:
+concurrency:
+  group: companion-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  companion:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: compagnon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install
+        shell: bash
+        run: npm ci
+      - name: Unit tests
+        shell: bash
+        run: npm test
+      - name: Integration tests (VS Code 1.143.1 downloaded, throwaway profile)
+        shell: bash
+        env:
+          COMPAGNON_TEST_TMP: ${{ runner.temp }}\compagnon
+        run: node out/test/integration/session-dock-test.js
+      - name: Package .vsix
+        shell: bash
+        run: npx vsce package --no-dependencies -o "${{ runner.temp }}/session-dock-companion-0.1.0.vsix"
+      - name: .vsix artifact (used by scripts/installer.ps1)
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-dock-companion-vsix
+          path: ${{ runner.temp }}/session-dock-companion-0.1.0.vsix
+          if-no-files-found: error
+      - name: Integration logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: companion-integration
+          path: ${{ runner.temp }}/compagnon/integration-*/*.jsonl
+          if-no-files-found: ignore
