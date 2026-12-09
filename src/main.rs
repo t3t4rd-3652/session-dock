@@ -44,8 +44,25 @@ Options :
   --reglages-ouverts   --cle-demarrage BASE    (captures : menu ouvert ; clé HKCU\\BASE\\Run de test)
 ";
 
+/// `println!` sans panique : une sortie standard refermée par l'appelant (tube fermé, p. ex. PowerShell
+/// qui capture la sortie d'un exe fenêtré sans l'attendre) perd la ligne au lieu d'arrêter le programme.
+macro_rules! sortie {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
+/// `eprintln!` sans panique (même raison, sur la sortie d'erreur).
+macro_rules! erreur {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 /// Ligne de commande d'un exe fenêtré : si la sortie standard n'est pas déjà redirigée (tube, fichier),
-/// s'attache à la console du processus parent (terminal) pour que `println!` y écrive. Sans console
+/// s'attache à la console du processus parent (terminal) pour que `sortie!` y écrive. Sans console
 /// parente : rien (sortie perdue, code de sortie inchangé).
 #[cfg(windows)]
 fn attacher_console() {
@@ -152,21 +169,25 @@ fn liste(v: &Vue, json: bool, tout: bool) {
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&json!({"compteurs": format!("{:?}", v.compteurs), "avertissements": v.avertissements, "projets": projets})).unwrap_or_default());
+        sortie!("{}", serde_json::to_string_pretty(&json!({"compteurs": format!("{:?}", v.compteurs), "avertissements": v.avertissements, "projets": projets})).unwrap_or_default());
         return;
     }
     let c = &v.compteurs;
-    println!(
+    sortie!(
         "ouvertes {} · fermées {} · effacées {} · effacées bientôt {} · fenêtres {}",
-        c.ouvertes, c.fermees, c.effacees, c.effacees_bientot, c.fenetres
+        c.ouvertes,
+        c.fermees,
+        c.effacees,
+        c.effacees_bientot,
+        c.fenetres
     );
     for a in &v.avertissements {
-        println!("! {a}");
+        sortie!("! {a}");
     }
     for p in v.projets.iter().filter(|p| tout || !p.masque_par_defaut) {
-        println!("{} [{}] {:?}", p.p.dossier, p.p.hote, p.presence);
+        sortie!("{} [{}] {:?}", p.p.dossier, p.p.hote, p.presence);
         for s in p.sessions.iter().filter(|s| tout || !s.masquee_par_defaut) {
-            println!(
+            sortie!(
                 "  {} {} {} {}",
                 s.s.session_id,
                 s.s.etat.libelle(),
@@ -193,11 +214,14 @@ fn principal() -> Result<ExitCode, String> {
     let sources = a.reglage.resoudre();
     match cmd.as_slice() {
         ["aide"] => {
-            print!("{AIDE}");
+            {
+                use std::io::Write as _;
+                let _ = write!(std::io::stdout(), "{AIDE}");
+            }
             Ok(ExitCode::SUCCESS)
         }
         ["version"] => {
-            println!(
+            sortie!(
                 "session-dock {} ({})",
                 session_dock::version(),
                 session_dock::formats_claude::MATRICE_VERSIONS
@@ -224,7 +248,7 @@ fn principal() -> Result<ExitCode, String> {
                             .join(" ; ")
                     ),
                 };
-                println!(
+                sortie!(
                     "hôte {} fenêtre {:?} verdict {} dossiers({}) {:?} sessions {} — {d}",
                     f.pid_hote,
                     f.window_id,
@@ -257,7 +281,7 @@ fn principal() -> Result<ExitCode, String> {
             );
             m.noter_reprise(&r);
             if a.json {
-                println!(
+                sortie!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "session_id": r.session_id, "dossier": r.dossier, "branche": r.branche.map(|b| b.code()),
@@ -268,9 +292,9 @@ fn principal() -> Result<ExitCode, String> {
                 );
             } else {
                 for e in &r.etapes {
-                    println!("  {e}");
+                    sortie!("  {e}");
                 }
-                println!(
+                sortie!(
                     "{} [{}]",
                     r.message(),
                     r.branche.map(|b| b.code()).unwrap_or("-")
@@ -284,7 +308,7 @@ fn principal() -> Result<ExitCode, String> {
         }
         ["ouvrir", d] => match moteur::ouvrir(&sources, d) {
             Ok(m) => {
-                println!("{m}");
+                sortie!("{m}");
                 let j = session_dock::journal::Journal::nouveau(&sources.donnees);
                 let mut e = session_dock::journal::Entree::nouvelle("ouvrir", "ouvert");
                 e.dossier = Some(session_dock::chemins::normaliser(d));
@@ -292,7 +316,7 @@ fn principal() -> Result<ExitCode, String> {
                 Ok(ExitCode::SUCCESS)
             }
             Err(m) => {
-                eprintln!("refus : {m}");
+                erreur!("refus : {m}");
                 Ok(ExitCode::from(1))
             }
         },
@@ -300,7 +324,7 @@ fn principal() -> Result<ExitCode, String> {
             let pid: u32 = pid.parse().map_err(|_| "PID d'hôte attendu")?;
             let m = std::sync::Mutex::new(Moteur::ouvrir(sources));
             let issue = moteur::fermer(&m, pid);
-            println!("{}", issue.message());
+            sortie!("{}", issue.message());
             Ok(
                 if matches!(
                     issue,
@@ -320,7 +344,7 @@ fn principal() -> Result<ExitCode, String> {
                 .magasin
                 .exporter(&m.catalogue, &h)
                 .map_err(|e| e.to_string())?;
-            println!("{}", f.display());
+            sortie!("{}", f.display());
             Ok(ExitCode::SUCCESS)
         }
         _ => Err(format!(
@@ -334,7 +358,7 @@ fn main() -> ExitCode {
     match principal() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("erreur : {e}");
+            erreur!("erreur : {e}");
             ExitCode::from(2)
         }
     }

@@ -22,22 +22,42 @@ fn jeu(racine: &Path, projet: &Path) {
 }
 
 fn session_dock(t: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_session-dock"))
-        .args([
-            "--racine-claude",
-            &t.join("claude").to_string_lossy(),
-            "--donnees",
-            &t.join("donnees").to_string_lossy(),
-            "--compagnon",
-            &t.join("compagnon").to_string_lossy(),
-            "--logs-vscode",
-            &t.join("logs").to_string_lossy(),
-            "--code-exe",
-            &t.join("absent").join("Code.exe").to_string_lossy(),
-        ])
-        .args(args)
-        .output()
-        .unwrap()
+    commande(t, args).output().unwrap()
+}
+
+fn commande(t: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_session-dock"));
+    c.args([
+        "--racine-claude",
+        &t.join("claude").to_string_lossy(),
+        "--donnees",
+        &t.join("donnees").to_string_lossy(),
+        "--compagnon",
+        &t.join("compagnon").to_string_lossy(),
+        "--logs-vscode",
+        &t.join("logs").to_string_lossy(),
+        "--code-exe",
+        &t.join("absent").join("Code.exe").to_string_lossy(),
+    ])
+    .args(args);
+    c
+}
+
+/// Sortie standard refermée par l'appelant avant l'écriture (PowerShell qui capture la sortie d'un
+/// exe fenêtré sans l'attendre) : la ligne est perdue, mais pas de panique et code de sortie normal.
+#[test]
+fn sortie_fermee_sans_panique() {
+    let t = tempfile::tempdir().unwrap();
+    let mut enfant = commande(t.path(), &["version"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(enfant.stdout.take());
+    let o = enfant.wait_with_output().unwrap();
+    let erreur = String::from_utf8_lossy(&o.stderr);
+    assert!(!erreur.contains("panicked"), "{erreur}");
+    assert!(o.status.success(), "code {:?} : {erreur}", o.status.code());
 }
 
 #[test]

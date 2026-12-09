@@ -50,7 +50,7 @@ losing anything**.
 ```powershell
 git clone https://github.com/t3t4rd-3652/session-dock.git
 cd session-dock
-cargo build --release
+cargo build --release --locked
 New-Item -ItemType Directory -Force dist | Out-Null
 cd compagnon; npm ci; npm run compile; npx vsce package --no-dependencies -o ..\dist\session-dock-companion-0.1.0.vsix; cd ..
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\installer.ps1 -Exe target\release\session-dock.exe -Vsix dist\session-dock-companion-0.1.0.vsix -Executer
@@ -100,7 +100,9 @@ by default (*Tout afficher* shows them).
 
 ### Command line
 
-The same executable works from a terminal (it writes to the console that started it):
+The same executable works from a terminal (it writes to the console that started it). In PowerShell, pipe it
+to capture its output (`session-dock liste --json | Out-String`): PowerShell does not wait for a windowed
+program whose output goes straight into a variable.
 
 ```text
 session-dock liste [--json] [--tout-afficher]   projects and conversations (no titles or messages)
@@ -166,8 +168,8 @@ Session Dock changes nothing in Claude Code or VS Code, so you can stop using it
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-features --locked
 cd compagnon; npm ci; npm test; npm run test:integration   # integration: downloads an isolated VS Code
 ```
 
