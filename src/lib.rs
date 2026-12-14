@@ -5,6 +5,9 @@
 
 pub mod apparence;
 pub mod atomique;
+pub mod bureau;
+#[cfg(windows)]
+pub mod capture_bureau;
 pub mod catalogue;
 pub mod chemins;
 pub mod compagnon;
@@ -12,15 +15,23 @@ pub mod composants;
 pub mod config;
 pub mod decouverte;
 pub mod demarrage;
+#[cfg(windows)]
+pub mod explorateur;
 pub mod fermeture;
 pub mod filtre;
 pub mod formats_claude;
 pub mod icones;
 pub mod journal;
 pub mod lien;
+#[cfg(windows)]
+pub mod liste_sauts;
 pub mod moteur;
 pub mod processus;
+#[cfg(windows)]
+pub mod redemarrage;
 pub mod reprise;
+pub mod restauration;
+pub mod restauration_vscode;
 pub mod ui;
 pub mod vscode;
 #[cfg(windows)]
