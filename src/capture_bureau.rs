@@ -14,9 +14,14 @@
 //!   (`DWMWA_CLOAKED`) : elle est ignorée comme toute fenêtre voilée, donc pas sauvegardée ;
 //! - un processus dont le jeton est illisible (élevé, autre compte) est classé « élevé » ;
 //! - le titre est lu par `InternalGetWindowText` (aucun message envoyé : pas de blocage sur une
-//!   fenêtre figée), tronqué à 1 023 caractères.
+//!   fenêtre figée), tronqué à 1 023 caractères ;
+//! - une fenêtre ancrée (Aero Snap) est sauvegardée à sa position réelle (voir [`corriger_ancrage`]),
+//!   mais rouverte comme fenêtre normale, plus ancrée ; ancrée PUIS réduite, elle garde son rectangle
+//!   d'avant l'ancrage (seul connu).
 
-use crate::bureau::{self, Ecartee, EtatBureau, FenetreSauvee, FenetreVue, Genre, RaisonEcart};
+use crate::bureau::{
+    self, Ecartee, EtatBureau, FenetreSauvee, FenetreVue, Genre, Placement, RaisonEcart, Rect,
+};
 
 /// Classes de fenêtres du bureau et de la barre des tâches : jamais sauvegardées.
 pub const CLASSES_SYSTEME: &[&str] = &[
@@ -165,6 +170,52 @@ pub fn genre_de(nom_exe: &str, classe: &str) -> Genre {
     }
 }
 
+/// `SW_SHOWNORMAL` : seul état où le rectangle affiché d'une fenêtre est son rectangle « normal ».
+const SW_NORMALE: u32 = 1;
+
+/// Placement d'une fenêtre ancrée (Aero Snap) corrigé (fonction pure).
+///
+/// Pour une fenêtre ancrée, `GetWindowPlacement` rend dans `rcNormalPosition` le rectangle d'AVANT
+/// l'ancrage, alors qu'elle s'affiche ailleurs : la rouvrir à ce rectangle la replacerait mal. Si la
+/// fenêtre est normale (`show_cmd` = `SW_SHOWNORMAL`) et que son rectangle réel `fenetre`
+/// (`GetWindowRect`, coordonnées écran), ramené dans le repère de `rcNormalPosition`, en diffère, ce
+/// rectangle réel devient `normal`. Sinon (rectangles égaux, fenêtre agrandie ou réduite, rectangle réel
+/// vide) le placement est rendu tel quel.
+///
+/// Repère : `rcNormalPosition` est en coordonnées de l'espace de travail, c'est-à-dire les coordonnées
+/// écran moins le décalage du coin haut-gauche de la zone de travail (`travail`, `rcWork`) par rapport
+/// à celui du moniteur (`moniteur`, `rcMonitor`) de la fenêtre : non nul quand la barre des tâches est
+/// à gauche ou en haut. Fenêtre outil (`WS_EX_TOOLWINDOW`, `outil`) : coordonnées écran, décalage nul.
+pub fn corriger_ancrage(
+    p: Placement,
+    fenetre: Rect,
+    travail: Rect,
+    moniteur: Rect,
+    outil: bool,
+) -> Placement {
+    if p.show_cmd != SW_NORMALE || fenetre.droite <= fenetre.gauche || fenetre.bas <= fenetre.haut {
+        return p;
+    }
+    let (dx, dy) = if outil {
+        (0, 0)
+    } else {
+        (
+            travail.gauche.saturating_sub(moniteur.gauche),
+            travail.haut.saturating_sub(moniteur.haut),
+        )
+    };
+    let reel = Rect {
+        gauche: fenetre.gauche.saturating_sub(dx),
+        haut: fenetre.haut.saturating_sub(dy),
+        droite: fenetre.droite.saturating_sub(dx),
+        bas: fenetre.bas.saturating_sub(dy),
+    };
+    if reel == p.normal {
+        return p;
+    }
+    Placement { normal: reel, ..p }
+}
+
 /// Rend le processus conscient du DPI par écran (v2), pour que placements lus et posés soient en
 /// pixels physiques sur tous les écrans. Erreur ignorée : réglage déjà fait (manifeste, eframe) ou
 /// impossible ; sans effet si déjà dans ce mode.
@@ -211,7 +262,7 @@ pub fn capturer(pris_le: String) -> EtatBureau {
                 // Retenue ⇒ exe lisible (sinon `ExeInconnu`).
                 let Some(exe) = e.exe else { continue };
                 // Fenêtre disparue entre l'énumération et la lecture : rien à sauvegarder.
-                let Some(placement) = win::placement(e.hwnd) else {
+                let Some(placement) = win::placement_corrige(e.hwnd) else {
                     continue;
                 };
                 let (ligne_commande, aumid) = procs.details(e.pid);
@@ -237,17 +288,21 @@ pub fn capturer(pris_le: String) -> EtatBureau {
 
 /// Lectures Win32 (le module entier est `#[cfg(windows)]`).
 mod win {
-    use super::{Decision, InfosFenetre, decider, est_ignoree};
+    use super::{Decision, InfosFenetre, WS_EX_TOOLWINDOW, corriger_ancrage, decider, est_ignoree};
     use crate::bureau::{Placement, Rect};
     use std::collections::HashMap;
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationProcess, ProcessCommandLineInformation,
     };
+    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Foundation::{
         APPMODEL_ERROR_NO_APPLICATION, CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
         ERROR_SUCCESS, GetLastError, HANDLE, HWND, LPARAM, S_OK, UNICODE_STRING,
     };
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
@@ -258,6 +313,7 @@ mod win {
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
         GetWindowPlacement, GetWindowThreadProcessId, InternalGetWindowText, IsWindowVisible,
@@ -580,6 +636,59 @@ mod win {
             },
         })
     }
+
+    fn rect(r: &RECT) -> Rect {
+        Rect {
+            gauche: r.left,
+            haut: r.top,
+            droite: r.right,
+            bas: r.bottom,
+        }
+    }
+
+    /// Géométrie d'une fenêtre pour [`corriger_ancrage`] : rectangle réel (`GetWindowRect`, écran),
+    /// zone de travail et zone de son moniteur (le plus proche), style outil. `None` si illisible.
+    pub fn geometrie(hwnd: isize) -> Option<(Rect, Rect, Rect, bool)> {
+        let h = hwnd as HWND;
+        let mut r = RECT::default();
+        // SAFETY : `r` vivant pendant l'appel ; handle éventuellement disparu → échec sans effet.
+        if unsafe { GetWindowRect(h, &mut r) } == 0 {
+            return None;
+        }
+        // SAFETY : appel sans pointeur ; `MONITOR_DEFAULTTONEAREST` rend toujours un moniteur.
+        let m = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+        if m.is_null() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY : structure initialisée avec sa taille, vivante pendant l'appel.
+        if unsafe { GetMonitorInfoW(m, &mut mi) } == 0 {
+            return None;
+        }
+        // SAFETY : lecture sans effet.
+        let styles = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        Some((
+            rect(&r),
+            rect(&mi.rcWork),
+            rect(&mi.rcMonitor),
+            styles & WS_EX_TOOLWINDOW != 0,
+        ))
+    }
+
+    /// Placement actuel corrigé pour une fenêtre ancrée (Aero Snap, voir [`corriger_ancrage`]) ;
+    /// géométrie illisible : placement brut. `None` si la fenêtre a disparu.
+    pub fn placement_corrige(hwnd: isize) -> Option<Placement> {
+        let p = placement(hwnd)?;
+        Some(match geometrie(hwnd) {
+            Some((fenetre, travail, moniteur, outil)) => {
+                corriger_ancrage(p, fenetre, travail, moniteur, outil)
+            }
+            None => p,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -789,6 +898,118 @@ mod tests {
         );
         assert_eq!(genre_de("notepad.exe", "Notepad"), Genre::Appli);
         assert_eq!(genre_de("Codex.exe", "Chrome_WidgetWin_1"), Genre::Appli);
+    }
+
+    // ---- fenêtres ancrées (Aero Snap) -------------------------------------------------------------
+
+    fn r(gauche: i32, haut: i32, droite: i32, bas: i32) -> Rect {
+        Rect {
+            gauche,
+            haut,
+            droite,
+            bas,
+        }
+    }
+
+    fn normale(n: Rect) -> Placement {
+        Placement {
+            show_cmd: 1,
+            drapeaux: 0,
+            min: (-1, -1),
+            max: (-1, -1),
+            normal: n,
+        }
+    }
+
+    const ECRAN: Rect = Rect {
+        gauche: 0,
+        haut: 0,
+        droite: 1920,
+        bas: 1080,
+    };
+
+    #[test]
+    fn ancrage_barre_en_bas() {
+        let travail = r(0, 0, 1920, 1032);
+        let avant = normale(r(100, 100, 900, 700));
+        // Pas ancrée : rectangle réel = rectangle normal → inchangé.
+        assert_eq!(
+            corriger_ancrage(avant, r(100, 100, 900, 700), travail, ECRAN, false),
+            avant
+        );
+        // Ancrée à gauche : le rectangle réel remplace celui d'avant l'ancrage, le reste est gardé.
+        let p = corriger_ancrage(avant, r(0, 0, 960, 1032), travail, ECRAN, false);
+        assert_eq!(p, normale(r(0, 0, 960, 1032)));
+    }
+
+    #[test]
+    fn ancrage_barre_a_gauche() {
+        let travail = r(48, 0, 1920, 1080);
+        let avant = normale(r(100, 100, 900, 700));
+        // Pas ancrée : à l'écran, décalée de la largeur de la barre → aucune correction.
+        assert_eq!(
+            corriger_ancrage(avant, r(148, 100, 948, 700), travail, ECRAN, false),
+            avant
+        );
+        let p = corriger_ancrage(avant, r(48, 0, 984, 1080), travail, ECRAN, false);
+        assert_eq!(p.normal, r(0, 0, 936, 1080));
+    }
+
+    #[test]
+    fn ancrage_barre_en_haut() {
+        let travail = r(0, 48, 1920, 1080);
+        let avant = normale(r(100, 100, 900, 700));
+        assert_eq!(
+            corriger_ancrage(avant, r(100, 148, 900, 748), travail, ECRAN, false),
+            avant
+        );
+        let p = corriger_ancrage(avant, r(960, 48, 1920, 1080), travail, ECRAN, false);
+        assert_eq!(p.normal, r(960, 0, 1920, 1032));
+    }
+
+    #[test]
+    fn ancrage_moniteur_secondaire_a_gauche_avec_barre() {
+        let moniteur = r(-1920, 0, 0, 1080);
+        let travail = r(-1872, 0, 0, 1080);
+        let avant = normale(r(-1800, 100, -1000, 700));
+        assert_eq!(
+            corriger_ancrage(avant, r(-1752, 100, -952, 700), travail, moniteur, false),
+            avant
+        );
+        let p = corriger_ancrage(avant, r(-960, 0, 0, 1080), travail, moniteur, false);
+        assert_eq!(p.normal, r(-1008, 0, -48, 1080));
+    }
+
+    #[test]
+    fn ancrage_fenetre_outil_en_coordonnees_ecran() {
+        let travail = r(48, 0, 1920, 1080);
+        let avant = normale(r(148, 100, 948, 700));
+        assert_eq!(
+            corriger_ancrage(avant, r(148, 100, 948, 700), travail, ECRAN, true),
+            avant
+        );
+        let p = corriger_ancrage(avant, r(48, 0, 984, 1080), travail, ECRAN, true);
+        assert_eq!(p.normal, r(48, 0, 984, 1080));
+    }
+
+    #[test]
+    fn ancrage_agrandie_reduite_ou_rectangle_vide_inchangees() {
+        let travail = r(0, 0, 1920, 1032);
+        for show_cmd in [2u32, 3] {
+            let p = Placement {
+                show_cmd,
+                ..normale(r(100, 100, 900, 700))
+            };
+            // Réduite : GetWindowRect vaut -32000 ; agrandie : le rectangle de l'écran.
+            for reel in [r(-32000, -32000, -31840, -31972), r(-8, -8, 1928, 1040)] {
+                assert_eq!(corriger_ancrage(p, reel, travail, ECRAN, false), p);
+            }
+        }
+        let p = normale(r(100, 100, 900, 700));
+        assert_eq!(
+            corriger_ancrage(p, r(10, 10, 10, 500), travail, ECRAN, false),
+            p
+        );
     }
 
     /// Capture réelle en lecture seule : invariants seulement, rien n'est affiché.
@@ -1094,5 +1315,19 @@ mod tests {
         println!("  exes : {exes:?}");
         println!("  écartées : {} {raisons:?}", e.ecartees.len());
         println!("  fenetres_visibles : {}", fenetres_visibles().len());
+        // Fenêtres normales dont le rectangle affiché diffère du rectangle normal (ancrées).
+        let corrigees = e
+            .fenetres
+            .iter()
+            .filter(|f| win::placement(f.hwnd).is_some_and(|brut| brut != f.placement))
+            .count();
+        let normales = e
+            .fenetres
+            .iter()
+            .filter(|f| f.placement.show_cmd == SW_NORMALE)
+            .count();
+        println!(
+            "  ancrage : {corrigees} placement(s) corrigé(s) sur {normales} fenêtre(s) normale(s)"
+        );
     }
 }

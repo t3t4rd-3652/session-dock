@@ -6,6 +6,11 @@
 //! [`bureau::Systeme::placer`], puis reprend ses sessions par « Reprendre » (qui évite déjà les
 //! doublons). Jamais de relance par la ligne de commande sauvegardée.
 //!
+//! Sessions orphelines : sessions vivantes qu'aucune fenêtre sauvegardée ne porte (fenêtre VS Code
+//! sans dossier publié, titre ambigu, fenêtre d'un autre bureau virtuel…). [`completer`] les range dans
+//! `EtatBureau::sessions_orphelines` ; [`restaurer`] les reprend après les fenêtres, sans placement.
+//! Toute la restauration est bornée par un plafond de durée ([`PLAFOND_TOTAL`] dans le flux réel).
+//!
 //! Appariement par titre : toutes les fenêtres VS Code appartiennent au même processus `Code.exe`, le
 //! PID ne les départage pas ; le titre « [● ][<fichier> - ]<dossier> - Visual Studio Code » désigne le
 //! dossier (`reprise::titre_designe_dossier`). Ambiguïté → rien (pas de devinette).
@@ -28,8 +33,22 @@ use std::time::Duration;
 /// Pas du sondage des fenêtres pendant l'attente d'une fenêtre rouverte.
 pub const PAS_SONDAGE: Duration = Duration::from_millis(500);
 
+/// Attente maximale de la fenêtre d'un dossier rouvert dans le flux réel (premier lancement de VS Code
+/// après un démarrage de Windows compris).
+pub const DELAI_FENETRE: Duration = Duration::from_secs(60);
+
+/// Plafond de durée de toute la restauration VS Code dans le flux réel (ouvertures et reprises,
+/// orphelines comprises). Une reprise réelle peut durer ~55 s quand elle échoue (délais de
+/// `DelaisReprise`) : 10 min couvrent une dizaine de reprises lentes. Au-delà, plus rien n'est ouvert
+/// ni repris ; chaque fenêtre ou session sautée a son issue.
+pub const PLAFOND_TOTAL: Duration = Duration::from_secs(600);
+
+/// Exe cité dans le résultat d'une session orpheline (aucune fenêtre ne la porte).
+pub const EXE_ORPHELINE: &str = "Code.exe";
+
 /// Longueur maximale d'un détail d'issue (caractères).
 const DETAIL_MAX: usize = 200;
+const DELAI_TOTAL_DEPASSE: &str = "délai total dépassé";
 
 /// Fenêtre VS Code vue par Session Dock : dossiers ouverts et sessions Claude Code vivantes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -93,6 +112,10 @@ pub fn depuis_vue(v: &Vue) -> Vec<FenetreVsCodeVue> {
 ///
 /// Aucun candidat, deux candidats (dossiers homonymes dans deux fenêtres), ou une même vue revendiquée
 /// par deux fenêtres sauvegardées (titres identiques) → `dossier: None` et aucune session.
+///
+/// `etat.sessions_orphelines` est refait : sessions des vues qu'aucune fenêtre n'a revendiquées
+/// (exactement une fois), sauf celles qu'une fenêtre complétée porte déjà ; sans doublon, dans l'ordre
+/// des vues. Une session sans dossier fiable est déjà écartée par [`depuis_vue`] (pas de devinette).
 pub fn completer(etat: &mut EtatBureau, vues: &[FenetreVsCodeVue]) {
     let choix: Vec<Option<(usize, String)>> = etat
         .fenetres
@@ -136,6 +159,24 @@ pub fn completer(etat: &mut EtatBureau, vues: &[FenetreVsCodeVue]) {
             }
         }
     }
+    let mut portees: HashSet<String> = etat
+        .fenetres
+        .iter()
+        .filter_map(|f| match &f.genre {
+            Genre::VsCode { sessions, .. } => Some(sessions.iter().map(|s| s.id.clone())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    etat.sessions_orphelines = vues
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| revendications.get(i) != Some(&1))
+        .flat_map(|(_, v)| v.sessions.iter())
+        // `insert` vrai = ni portée par une fenêtre, ni déjà rangée.
+        .filter(|s| portees.insert(s.id.clone()))
+        .cloned()
+        .collect();
 }
 
 /// Ce dont la restauration des fenêtres VS Code a besoin de Session Dock (réel : [`OuvreurReel`] ;
@@ -187,12 +228,22 @@ fn issue_reprise(r: &reprise::Rapport) -> Result<(), String> {
 /// Une fenêtre déjà attribuée n'est jamais reprise pour une autre (dossiers homonymes). Fenêtre jamais
 /// apparue : `NonRestauree`, sessions non reprises (elles restent dans le catalogue de Session Dock).
 /// Placement ou reprise en échec : `RouverteNonPlacee` (détail court).
+///
+/// Puis chaque session de `etat.sessions_orphelines` est reprise, sans placement : un résultat chacune
+/// (exe [`EXE_ORPHELINE`]), `Restauree` si la reprise réussit, `NonRestauree` sinon.
+///
+/// `plafond` borne la durée de tout l'appel (mesurée par `sys.ecoule()`) : une fois atteint, plus
+/// aucune ouverture ni reprise (une fenêtre déjà ouverte est encore replacée) ; l'attente d'une fenêtre
+/// ne le dépasse pas. Fenêtre non ouverte : `NonRestauree("délai total dépassé…")` ; sessions sautées
+/// d'une fenêtre rouverte : `RouverteNonPlacee` ; orpheline sautée : `NonRestauree`.
 pub fn restaurer<S: bureau::Systeme, O: OuvreurVsCode>(
     sys: &mut S,
     ouvreur: &mut O,
     etat: &EtatBureau,
     delai_fenetre: Duration,
+    plafond: Duration,
 ) -> Vec<ResultatFenetre> {
+    let echeance = sys.ecoule().saturating_add(plafond);
     let mut a_rouvrir: Vec<&FenetreSauvee> = etat
         .fenetres
         .iter()
@@ -200,13 +251,33 @@ pub fn restaurer<S: bureau::Systeme, O: OuvreurVsCode>(
         .collect();
     a_rouvrir.sort_by_key(|f| std::cmp::Reverse(f.ordre_z));
     let mut prises: HashSet<isize> = HashSet::new();
-    a_rouvrir
+    let mut resultats: Vec<ResultatFenetre> = a_rouvrir
         .into_iter()
         .map(|f| ResultatFenetre {
             exe: bureau::nom_exe(&f.exe),
-            issue: restaurer_une(sys, ouvreur, f, delai_fenetre, &mut prises),
+            issue: restaurer_une(sys, ouvreur, f, delai_fenetre, echeance, &mut prises),
         })
-        .collect()
+        .collect();
+    for s in &etat.sessions_orphelines {
+        let issue = if sys.ecoule() >= echeance {
+            Issue::NonRestauree(format!(
+                "{DELAI_TOTAL_DEPASSE} : reprise {} non tentée",
+                prefixe_id(&s.id)
+            ))
+        } else {
+            match ouvreur.reprendre(&s.id, &s.dossier) {
+                Ok(()) => Issue::Restauree,
+                Err(e) => {
+                    Issue::NonRestauree(detail(&format!("reprise {} : {e}", prefixe_id(&s.id))))
+                }
+            }
+        };
+        resultats.push(ResultatFenetre {
+            exe: EXE_ORPHELINE.into(),
+            issue,
+        });
+    }
+    resultats
 }
 
 fn restaurer_une<S: bureau::Systeme, O: OuvreurVsCode>(
@@ -214,6 +285,7 @@ fn restaurer_une<S: bureau::Systeme, O: OuvreurVsCode>(
     ouvreur: &mut O,
     f: &FenetreSauvee,
     delai_fenetre: Duration,
+    echeance: Duration,
     prises: &mut HashSet<isize>,
 ) -> Issue {
     let Genre::VsCode { dossier, sessions } = &f.genre else {
@@ -227,18 +299,26 @@ fn restaurer_une<S: bureau::Systeme, O: OuvreurVsCode>(
     let hwnd = match deja {
         Some(h) => h,
         None => {
+            let reste = echeance.saturating_sub(sys.ecoule());
+            if reste.is_zero() {
+                return Issue::NonRestauree(format!(
+                    "{DELAI_TOTAL_DEPASSE} ; {} session(s) non reprise(s)",
+                    sessions.len()
+                ));
+            }
             if let Err(e) = ouvreur.ouvrir(dossier) {
                 return Issue::NonRestauree(detail(&format!(
                     "ouverture refusée : {e} ; {} session(s) non reprise(s)",
                     sessions.len()
                 )));
             }
-            match attendre_fenetre(sys, &exe, dossier, prises, delai_fenetre) {
+            let delai = delai_fenetre.min(reste);
+            match attendre_fenetre(sys, &exe, dossier, prises, delai) {
                 Some(h) => h,
                 None => {
                     return Issue::NonRestauree(format!(
                         "fenêtre VS Code non apparue en {:.1} s ; {} session(s) non reprise(s)",
-                        delai_fenetre.as_secs_f64(),
+                        delai.as_secs_f64(),
                         sessions.len()
                     ));
                 }
@@ -250,10 +330,20 @@ fn restaurer_une<S: bureau::Systeme, O: OuvreurVsCode>(
     if let Err(e) = sys.placer(hwnd, &f.placement) {
         ecarts.push(format!("placement impossible : {e}"));
     }
+    let mut sautees = 0usize;
     for s in sessions {
+        if sys.ecoule() >= echeance {
+            sautees += 1;
+            continue;
+        }
         if let Err(e) = ouvreur.reprendre(&s.id, &s.dossier) {
             ecarts.push(format!("reprise {} : {e}", prefixe_id(&s.id)));
         }
+    }
+    if sautees > 0 {
+        ecarts.push(format!(
+            "{DELAI_TOTAL_DEPASSE} : {sautees} session(s) non reprise(s)"
+        ));
     }
     if ecarts.is_empty() {
         Issue::Restauree
@@ -651,6 +741,8 @@ mod tests {
         refus_ouverture: Option<String>,
         refus_placement: HashSet<isize>,
         echecs_reprise: HashMap<String, String>,
+        /// Durée simulée de chaque reprise (le temps avance pendant `reprendre`).
+        duree_reprise: Duration,
         ouvertures: Vec<String>,
         placements: Vec<(isize, Placement)>,
         reprises: Vec<(String, String)>,
@@ -719,6 +811,8 @@ mod tests {
             m.reprises.push((session_id.into(), dossier.into()));
             m.actions
                 .push(format!("reprendre {}", prefixe_id(session_id)));
+            let d = m.duree_reprise;
+            m.t += d;
             match m.echecs_reprise.get(session_id) {
                 Some(e) => Err(e.clone()),
                 None => Ok(()),
@@ -732,6 +826,8 @@ mod tests {
     }
 
     const DELAI: Duration = Duration::from_secs(10);
+    /// Plafond jamais atteint (tests qui ne portent pas sur lui).
+    const PLAFOND: Duration = Duration::from_secs(3600);
 
     #[test]
     fn fenetre_deja_rouverte_par_vscode_pas_d_ouverture() {
@@ -746,7 +842,7 @@ mod tests {
             vec![ss(S1, ALPHA)],
         );
         let p = f.placement;
-        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI, PLAFOND);
         assert_eq!(
             r,
             vec![ResultatFenetre {
@@ -780,7 +876,7 @@ mod tests {
             vec![ss(S1, ALPHA), ss(S2, r"D:\Projets\alpha\sous")],
         );
         let p = f.placement;
-        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI, PLAFOND);
         assert_eq!(r[0].issue, Issue::Restauree);
         let m = m.borrow();
         assert_eq!(m.ouvertures, vec![ALPHA.to_string()]);
@@ -816,6 +912,7 @@ mod tests {
             &mut ouv,
             &etat(vec![sauvee("alpha - Visual Studio Code", 0, None, vec![])]),
             DELAI,
+            PLAFOND,
         );
         assert!(matches!(&r[0].issue, Issue::NonRestauree(d) if d.contains("inconnu")));
         let m = m.borrow();
@@ -831,7 +928,7 @@ mod tests {
             Some(ALPHA),
             vec![ss(S1, ALPHA), ss(S2, ALPHA)],
         );
-        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI, PLAFOND);
         match &r[0].issue {
             Issue::NonRestauree(d) => {
                 assert!(
@@ -860,7 +957,7 @@ mod tests {
             Some(ALPHA),
             vec![ss(S1, ALPHA)],
         );
-        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI, PLAFOND);
         assert!(
             matches!(&r[0].issue, Issue::NonRestauree(d) if d.contains("ouverture refusée : dossier introuvable"))
         );
@@ -885,7 +982,7 @@ mod tests {
             Some(ALPHA),
             vec![ss(S1, ALPHA), ss(S2, ALPHA)],
         );
-        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI, PLAFOND);
         let Issue::RouverteNonPlacee(d) = &r[0].issue else {
             panic!("issue inattendue : {:?}", r[0].issue);
         };
@@ -914,7 +1011,7 @@ mod tests {
             Some(ALPHA),
             vec![ss(S1, ALPHA)],
         );
-        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI, PLAFOND);
         assert!(
             matches!(&r[0].issue, Issue::RouverteNonPlacee(d) if d.starts_with("placement impossible"))
         );
@@ -945,7 +1042,7 @@ mod tests {
                 vec![ss(S2, BETA)],
             ),
         ]);
-        let r = restaurer(&mut sys, &mut ouv, &e, DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &e, DELAI, PLAFOND);
         assert_eq!(r.len(), 2, "l'appli n'a pas de résultat ici");
         assert!(
             r.iter()
@@ -978,7 +1075,7 @@ mod tests {
             sauvee("proj - Visual Studio Code", 0, Some(r"E:\b\proj"), vec![]),
             sauvee("proj - Visual Studio Code", 1, Some(r"D:\a\proj"), vec![]),
         ]);
-        let r = restaurer(&mut sys, &mut ouv, &e, DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &e, DELAI, PLAFOND);
         assert!(r.iter().all(|x| x.issue == Issue::Restauree), "{r:?}");
         let m = m.borrow();
         // D:\a\proj (Z = 1) d'abord : la fenêtre présente ; E:\b\proj : ouverte, nouvelle fenêtre.
@@ -998,10 +1095,200 @@ mod tests {
             ..Default::default()
         });
         let f = sauvee("alpha - Visual Studio Code", 0, Some(ALPHA), vec![]);
-        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI);
+        let r = restaurer(&mut sys, &mut ouv, &etat(vec![f]), DELAI, PLAFOND);
         assert_eq!(r[0].issue, Issue::Restauree);
         // L'exe illisible est admis sur son titre ; l'autre exe jamais.
         assert_eq!(m.borrow().placements[0].0, 0x41);
+    }
+
+    // ---- sessions orphelines et plafond -----------------------------------------------------------
+
+    const S4: &str = "3a7d9e21-4b5c-4d6e-8f70-112233445566";
+
+    #[test]
+    fn completer_vue_sans_dossier_sessions_orphelines() {
+        // Mesuré sur le poste : une fenêtre VS Code sans dossier publié porte des sessions.
+        let vues = vec![
+            FenetreVsCodeVue {
+                dossiers: vec![ALPHA.into()],
+                sessions: vec![ss(S1, ALPHA)],
+            },
+            FenetreVsCodeVue {
+                dossiers: vec![],
+                sessions: vec![ss(S2, BETA), ss(S3, r"D:\Projets\gamma")],
+            },
+        ];
+        let mut e = etat(vec![sauvee("alpha - Visual Studio Code", 0, None, vec![])]);
+        // Un reste d'un appel précédent est remplacé.
+        e.sessions_orphelines = vec![ss(S4, ALPHA)];
+        completer(&mut e, &vues);
+        assert_eq!(genre_vscode(&e.fenetres[0]).1, &[ss(S1, ALPHA)]);
+        assert_eq!(
+            e.sessions_orphelines,
+            vec![ss(S2, BETA), ss(S3, r"D:\Projets\gamma")]
+        );
+        // Deuxième appel : même résultat.
+        let avant = e.clone();
+        completer(&mut e, &vues);
+        assert_eq!(e, avant);
+    }
+
+    #[test]
+    fn completer_vue_revendiquee_deux_fois_sessions_orphelines() {
+        let mut e = etat(vec![
+            sauvee("alpha - Visual Studio Code", 0, None, vec![]),
+            sauvee("a.txt - alpha - Visual Studio Code", 1, None, vec![]),
+            sauvee("beta - Visual Studio Code", 2, None, vec![]),
+        ]);
+        completer(&mut e, &vues_alpha_beta());
+        // Les sessions d'alpha ne sont portées par aucune fenêtre ; celles de beta le sont.
+        assert_eq!(e.sessions_orphelines, vec![ss(S1, ALPHA)]);
+    }
+
+    #[test]
+    fn completer_session_deja_portee_ni_doublon() {
+        let vues = vec![
+            FenetreVsCodeVue {
+                dossiers: vec![ALPHA.into()],
+                sessions: vec![ss(S1, ALPHA)],
+            },
+            FenetreVsCodeVue {
+                dossiers: vec![],
+                sessions: vec![ss(S1, ALPHA), ss(S2, BETA)],
+            },
+            FenetreVsCodeVue {
+                dossiers: vec![r"D:\Projets\gamma".into()],
+                sessions: vec![ss(S2, BETA)],
+            },
+        ];
+        let mut e = etat(vec![sauvee("alpha - Visual Studio Code", 0, None, vec![])]);
+        completer(&mut e, &vues);
+        assert_eq!(e.sessions_orphelines, vec![ss(S2, BETA)]);
+        // Aucune fenêtre VS Code sauvegardée : toutes les sessions sont orphelines, sans doublon.
+        let mut vide = etat(vec![appli(0)]);
+        completer(&mut vide, &vues);
+        assert_eq!(vide.sessions_orphelines, vec![ss(S1, ALPHA), ss(S2, BETA)]);
+    }
+
+    #[test]
+    fn orphelines_reprises_apres_les_fenetres_sans_placement() {
+        let (m, mut sys, mut ouv) = doubles(Monde {
+            fenetres: vec![vue_code(0x10, "alpha - Visual Studio Code")],
+            echecs_reprise: HashMap::from([(
+                S3.to_string(),
+                format!("échec : aucune session {S3} vivante"),
+            )]),
+            ..Default::default()
+        });
+        let mut e = etat(vec![sauvee(
+            "alpha - Visual Studio Code",
+            0,
+            Some(ALPHA),
+            vec![ss(S1, ALPHA)],
+        )]);
+        e.sessions_orphelines = vec![ss(S2, BETA), ss(S3, BETA)];
+        let r = restaurer(&mut sys, &mut ouv, &e, DELAI, PLAFOND);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].issue, Issue::Restauree);
+        assert_eq!(
+            r[1],
+            ResultatFenetre {
+                exe: EXE_ORPHELINE.into(),
+                issue: Issue::Restauree
+            }
+        );
+        let Issue::NonRestauree(d) = &r[2].issue else {
+            panic!("issue inattendue : {:?}", r[2].issue);
+        };
+        assert!(
+            d.starts_with("reprise 2f6c3a10 : ") && !d.contains(S3),
+            "{d}"
+        );
+        let m = m.borrow();
+        assert_eq!(
+            m.actions,
+            vec![
+                "placer 0x10".to_string(),
+                "reprendre 0b966552".to_string(),
+                "reprendre 1104bd32".to_string(),
+                "reprendre 2f6c3a10".to_string(),
+            ]
+        );
+        assert_eq!(m.reprises[1], (S2.to_string(), BETA.to_string()));
+        assert!(m.ouvertures.is_empty());
+    }
+
+    #[test]
+    fn plafond_total_borne_ouvertures_et_reprises() {
+        let (m, mut sys, mut ouv) = doubles(Monde {
+            fenetres: vec![vue_code(0x10, "alpha - Visual Studio Code")],
+            sur_ouverture: vec![(
+                BETA.into(),
+                Duration::from_secs(1),
+                vue_code(0x20, "beta - Visual Studio Code"),
+            )],
+            duree_reprise: Duration::from_secs(40),
+            ..Default::default()
+        });
+        let mut e = etat(vec![
+            sauvee(
+                "beta - Visual Studio Code",
+                0,
+                Some(BETA),
+                vec![ss(S3, BETA)],
+            ),
+            sauvee(
+                "alpha - Visual Studio Code",
+                1,
+                Some(ALPHA),
+                vec![ss(S1, ALPHA), ss(S2, ALPHA)],
+            ),
+        ]);
+        e.sessions_orphelines = vec![ss(S4, ALPHA)];
+        let r = restaurer(&mut sys, &mut ouv, &e, DELAI, Duration::from_secs(30));
+        // alpha (dessous) d'abord : placée, S1 reprise (40 s), S2 sautée.
+        let Issue::RouverteNonPlacee(d) = &r[0].issue else {
+            panic!("issue inattendue : {:?}", r[0].issue);
+        };
+        assert_eq!(d, "délai total dépassé : 1 session(s) non reprise(s)");
+        // beta : plus d'ouverture.
+        assert_eq!(
+            r[1].issue,
+            Issue::NonRestauree("délai total dépassé ; 1 session(s) non reprise(s)".into())
+        );
+        // Orpheline : sautée, avec son issue.
+        assert_eq!(
+            r[2],
+            ResultatFenetre {
+                exe: EXE_ORPHELINE.into(),
+                issue: Issue::NonRestauree(
+                    "délai total dépassé : reprise 3a7d9e21 non tentée".into()
+                )
+            }
+        );
+        let m = m.borrow();
+        assert!(m.ouvertures.is_empty());
+        assert_eq!(m.reprises, vec![(S1.to_string(), ALPHA.to_string())]);
+        assert_eq!(m.placements.len(), 1);
+        assert_eq!(m.t, Duration::from_secs(40));
+    }
+
+    #[test]
+    fn attente_de_fenetre_bornee_par_le_plafond() {
+        let (m, mut sys, mut ouv) = doubles(Monde::default());
+        let f = sauvee("alpha - Visual Studio Code", 0, Some(ALPHA), vec![]);
+        let r = restaurer(
+            &mut sys,
+            &mut ouv,
+            &etat(vec![f]),
+            DELAI,
+            Duration::from_secs(4),
+        );
+        assert!(
+            matches!(&r[0].issue, Issue::NonRestauree(d) if d.starts_with("fenêtre VS Code non apparue en 4.0 s")),
+            "{r:?}"
+        );
+        assert_eq!(m.borrow().t, Duration::from_secs(4));
     }
 
     // ---- outils -----------------------------------------------------------------------------------
