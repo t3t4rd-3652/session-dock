@@ -46,6 +46,31 @@ const ATTENTE_BUREAU_MAX: Duration = Duration::from_secs(120);
 /// Pause après l'apparition de la barre (programmes du démarrage, réseau, VS Code qui rouvre seul).
 const PAUSE_APRES_BUREAU: Duration = Duration::from_secs(10);
 const PAS_BUREAU: Duration = Duration::from_millis(500);
+/// Écart maximal entre la capture et le démarrage de Windows : au-delà, l'instantané vient d'un
+/// redémarrage annulé ou bloqué (la valeur RunOnce est restée posée) et n'est pas restauré. Large, pour
+/// couvrir un arrêt lent ou des mises à jour installées pendant le redémarrage.
+const ECART_DEMARRAGE_MAX: Duration = Duration::from_secs(2 * 3600);
+
+/// L'instantané pris à `pris_le` (RFC 3339) est-il celui du redémarrage qui a eu lieu à `demarrage` ?
+/// Non s'il est illisible, postérieur au démarrage, ou pris plus de [`ECART_DEMARRAGE_MAX`] avant.
+fn perime(pris_le: &str, demarrage: chrono::DateTime<chrono::Utc>) -> bool {
+    let Ok(pris) = chrono::DateTime::parse_from_rfc3339(pris_le) else {
+        return true;
+    };
+    let ecart = demarrage.signed_duration_since(pris.with_timezone(&chrono::Utc));
+    match ecart.to_std() {
+        Ok(e) => e > ECART_DEMARRAGE_MAX,
+        Err(_) => true, // capture postérieure au démarrage
+    }
+}
+
+/// Heure de démarrage de Windows : maintenant moins le temps écoulé depuis le démarrage.
+fn heure_demarrage() -> chrono::DateTime<chrono::Utc> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    // SAFETY : aucun argument, aucune précondition.
+    let ms = unsafe { GetTickCount64() };
+    chrono::Utc::now() - chrono::Duration::milliseconds(ms as i64)
+}
 
 /// Clé RunOnce visée (paramétrable : base de test sous HKCU dans les tests, jamais la vraie clé).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -525,8 +550,30 @@ pub fn restaurer(sources: &config::Sources, a_blanc: bool) -> Result<String, Str
     let Some(etat) = bureau::lire(&sources.donnees)? else {
         return Ok(RIEN_A_RESTAURER.into());
     };
+    let est_perime = perime(&etat.pris_le, heure_demarrage());
     if a_blanc {
-        return Ok(plan(&etat));
+        let p = plan(&etat);
+        return Ok(if est_perime {
+            format!(
+                "{p}\ninstantané périmé : pris avant un redémarrage annulé, il ne serait pas restauré"
+            )
+        } else {
+            p
+        });
+    }
+    if est_perime {
+        let consomme = bureau::marquer_consomme(&sources.donnees);
+        let mut details = vec![resume_capture(&etat)];
+        if let Err(e) = &consomme {
+            details.push(format!("instantané non marqué consommé ({e})"));
+        }
+        noter(&sources.donnees, ARG_RESTAURER, "perime", details, debut);
+        let message =
+            "instantané périmé (redémarrage annulé ou bloqué après la sauvegarde) : rien rouvert";
+        return match consomme {
+            Ok(()) => Ok(message.into()),
+            Err(e) => Err(format!("{message} ; instantané non marqué consommé ({e})")),
+        };
     }
     let mut sys = SystemeReel::new();
     let bureau_pret = attendre_bureau(&mut sys, barre_des_taches);
@@ -963,7 +1010,7 @@ mod tests {
             "{p}"
         );
         assert!(
-            p.ends_with("exes : Code.exe ×2, FACTICE.exe, explorer.exe"),
+            p.contains("exes : Code.exe ×2, FACTICE.exe, explorer.exe"),
             "{p}"
         );
         sans_secret(&p);
@@ -972,6 +1019,41 @@ mod tests {
         assert_eq!(std::fs::read(bureau::chemin(&s.donnees)).unwrap(), avant);
         assert!(!bureau::chemin_consomme(&s.donnees).exists());
         assert!(!Journal::nouveau(&s.donnees).chemin.exists());
+    }
+
+    #[test]
+    fn perime_selon_l_heure_de_demarrage() {
+        let demarrage = chrono::DateTime::parse_from_rfc3339("2026-12-15T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // Juste avant le démarrage, ou arrêt lent (mises à jour) : restauré.
+        assert!(!perime("2026-12-15T09:59:00.000Z", demarrage));
+        assert!(!perime("2026-12-15T08:00:01.000Z", demarrage));
+        // Plus de 2 h avant (redémarrage annulé, puis redémarrage plus tard) : périmé.
+        assert!(perime("2026-12-15T07:59:00.000Z", demarrage));
+        assert!(perime("2026-12-13T10:00:00.000Z", demarrage));
+        // Pris après ce démarrage, ou illisible : périmé.
+        assert!(perime("2026-12-15T10:00:01.000Z", demarrage));
+        assert!(perime("pas une date", demarrage));
+        // Fuseau quelconque accepté.
+        assert!(!perime("2026-12-15T10:58:00+01:00", demarrage));
+    }
+
+    #[test]
+    fn restaurer_perime_consomme_sans_rien_ouvrir() {
+        let t = tempfile::tempdir().unwrap();
+        let s = sources(t.path());
+        // Daté après ce démarrage (dans une heure) : périmé quel que soit le poste, rien n'est lancé.
+        let mut e = exemple();
+        e.pris_le = crate::compagnon::horodatage(chrono::Utc::now() + chrono::Duration::hours(1));
+        bureau::ecrire(&s.donnees, &e).unwrap();
+        let m = restaurer(&s, false).unwrap();
+        assert!(m.contains("instantané périmé"), "{m}");
+        assert!(!bureau::chemin(&s.donnees).exists());
+        assert!(bureau::chemin_consomme(&s.donnees).exists());
+        let journal = std::fs::read_to_string(Journal::nouveau(&s.donnees).chemin).unwrap();
+        assert!(journal.contains("perime"), "{journal}");
+        sans_secret(&journal);
     }
 
     #[test]
@@ -1240,6 +1322,10 @@ mod tests {
             .retain(|f| f.hwnd == m.hwnd || f.hwnd == x.hwnd);
         etat.ecartees.clear();
         etat.sessions_orphelines.clear();
+        // Instantané daté juste avant le démarrage de Windows, comme après un vrai redémarrage
+        // (sinon il serait jugé périmé).
+        etat.pris_le =
+            crate::compagnon::horodatage(heure_demarrage() - chrono::Duration::minutes(1));
         for (z, f) in etat.fenetres.iter_mut().enumerate() {
             f.ordre_z = z as u32;
             if let Genre::Explorateur { dossier } = &mut f.genre {
