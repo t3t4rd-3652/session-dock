@@ -482,16 +482,24 @@ fn sauver_avec(
         return Ok(format!("instantané écrit : {resume}"));
     }
     if !confirmer(&message_confirmation(&resume)) {
-        noter(
-            &sources.donnees,
-            action,
-            "annule",
-            vec![resume.clone()],
-            debut,
-        );
+        // Une valeur RunOnce restée d'un redémarrage précédent bloqué restaurerait cet état refusé.
+        let mut details = vec![resume.clone()];
+        if let Err(r) = retirer_runonce(cle) {
+            details.push(format!("valeur RunOnce non retirée : {r}"));
+        }
+        noter(&sources.donnees, action, "annule", details, debut);
         return Ok(format!(
             "redémarrage annulé : instantané gardé, aucune restauration programmée ({resume})"
         ));
+    }
+    // Instantané redaté au « Oui » : la boîte a pu rester ouverte longtemps, et la règle de
+    // péremption compare cette heure à celle du démarrage.
+    let mut etat = etat.clone();
+    etat.pris_le = crate::compagnon::horodatage(chrono::Utc::now());
+    if let Err(e) = bureau::ecrire(&sources.donnees, &etat) {
+        let m = format!("instantané non redaté ({e})");
+        noter(&sources.donnees, action, "echec", vec![m.clone()], debut);
+        return Err(m);
     }
     let defaut = donnees_par_defaut();
     let env = std::env::var_os("SESSION_DOCK_DONNEES");
@@ -647,7 +655,7 @@ mod tests {
         HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegDeleteTreeW, RegOpenKeyExW,
     };
 
-    const S1: &str = "0b966552-77f9-4cb4-83a6-c4990c0dce8e";
+    const S1: &str = "a1b2c3d4-0000-4000-8000-000000000001";
     const EXE: &str = r"C:\Users\u\AppData\Local\Programs\session-dock\session-dock.exe";
     const TITRE_SECRET: &str = "Titre privé de la fenêtre";
     const LIGNE_SECRETE: &str = r#""C:\x\FACTICE.exe" --jeton-prive"#;
@@ -944,7 +952,22 @@ mod tests {
                 pose.as_deref(),
                 Some(commande_runonce(exe, Some(&s.donnees)).as_str())
             );
-            retirer_runonce(&cle).unwrap();
+            // Instantané redaté au « Oui », contenu inchangé sinon.
+            let ecrit = bureau::lire(&s.donnees).unwrap().unwrap();
+            assert_ne!(ecrit.pris_le, e.pris_le);
+            assert!(!perime(&ecrit.pris_le, chrono::Utc::now()));
+            assert_eq!(ecrit.fenetres, e.fenetres);
+
+            // Redémarrage resté bloqué (valeur RunOnce encore posée), puis Non : la valeur est retirée,
+            // pour que l'état refusé ne soit pas restauré au prochain démarrage.
+            sauver_avec(&s, exe, &cle, &e, true, &mut |_| false, &mut || {
+                panic!("aucun redémarrage attendu")
+            })
+            .unwrap();
+            assert_eq!(
+                registre::lire_texte(&cle.cle, VALEUR_RUNONCE).unwrap(),
+                None
+            );
 
             // Oui, mais le redémarrage échoue : RunOnce retiré, erreur.
             let err = sauver_avec(&s, exe, &cle, &e, true, &mut |_| true, &mut || {
@@ -986,7 +1009,7 @@ mod tests {
             sans_secret(&m);
             // Journal : compteurs seulement.
             let j = std::fs::read_to_string(Journal::nouveau(&s.donnees).chemin).unwrap();
-            assert_eq!(j.lines().count(), 5);
+            assert_eq!(j.lines().count(), 6);
             sans_secret(&j);
         });
         supprimer_base(&base);
@@ -1446,6 +1469,10 @@ mod tests {
              fenêtres restantes {restantes}, msinfo32 vivant {}",
             msinfo32_vivant()
         );
+        // Nettoyage par chemins exacts : dossier d'essai, données, puis la racine si elle est vide.
+        let _ = std::fs::remove_dir_all(&dossier);
+        let _ = std::fs::remove_dir_all(&s.donnees);
+        let _ = std::fs::remove_dir(&racine);
         assert_eq!(egaux, 2, "placement relu différent");
         assert!(consomme, "instantané non consommé");
         assert!(

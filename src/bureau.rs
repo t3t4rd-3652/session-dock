@@ -270,7 +270,7 @@ mod tests {
             genre: Genre::VsCode {
                 dossier: Some(r"D:\p".into()),
                 sessions: vec![SessionSauvee {
-                    id: "0b966552-77f9-4cb4-83a6-c4990c0dce8e".into(),
+                    id: "a1b2c3d4-0000-4000-8000-000000000001".into(),
                     dossier: r"D:\p".into(),
                 }],
             },

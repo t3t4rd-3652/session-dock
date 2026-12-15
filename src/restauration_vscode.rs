@@ -438,7 +438,7 @@ mod tests {
     use std::io;
     use std::rc::Rc;
 
-    const S1: &str = "0b966552-77f9-4cb4-83a6-c4990c0dce8e";
+    const S1: &str = "a1b2c3d4-0000-4000-8000-000000000001";
     const S2: &str = "1104bd32-9575-4723-a257-ace5e130eca1";
     const S3: &str = "2f6c3a10-1d2e-4f5a-9b8c-7d6e5f4a3b2c";
     const CODE: &str = r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe";
@@ -746,7 +746,7 @@ mod tests {
         ouvertures: Vec<String>,
         placements: Vec<(isize, Placement)>,
         reprises: Vec<(String, String)>,
-        /// Ordre des actions (« ouvrir D », « placer 0x10 », « reprendre 0b966552 »).
+        /// Ordre des actions (« ouvrir D », « placer 0x10 », « reprendre a1b2c3d4 »).
         actions: Vec<String>,
     }
 
@@ -893,7 +893,7 @@ mod tests {
             vec![
                 format!("ouvrir {ALPHA}"),
                 "placer 0x20".to_string(),
-                "reprendre 0b966552".to_string(),
+                "reprendre a1b2c3d4".to_string(),
                 "reprendre 1104bd32".to_string(),
             ]
         );
@@ -1055,7 +1055,7 @@ mod tests {
                 "placer 0x11".to_string(),
                 "reprendre 1104bd32".to_string(),
                 "placer 0x10".to_string(),
-                "reprendre 0b966552".to_string(),
+                "reprendre a1b2c3d4".to_string(),
             ]
         );
     }
@@ -1209,7 +1209,7 @@ mod tests {
             m.actions,
             vec![
                 "placer 0x10".to_string(),
-                "reprendre 0b966552".to_string(),
+                "reprendre a1b2c3d4".to_string(),
                 "reprendre 1104bd32".to_string(),
                 "reprendre 2f6c3a10".to_string(),
             ]
@@ -1322,12 +1322,12 @@ mod tests {
     fn uuids_masques_et_detail_borne() {
         assert_eq!(
             masquer_uuids(&format!("é {S1}, {}", S2.to_uppercase())),
-            "é 0b966552…, 1104BD32…"
+            "é a1b2c3d4…, 1104BD32…"
         );
         assert_eq!(masquer_uuids("sans identifiant"), "sans identifiant");
         assert_eq!(masquer_uuids(&S1[..35]), &S1[..35]);
         assert_eq!(prefixe_id("abc"), "abc");
-        assert_eq!(prefixe_id(S1), "0b966552");
+        assert_eq!(prefixe_id(S1), "a1b2c3d4");
         let long = "é".repeat(500);
         let d = detail(&long);
         assert_eq!(d.chars().count(), DETAIL_MAX);
