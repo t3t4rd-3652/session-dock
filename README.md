@@ -98,6 +98,34 @@ start-with-Windows entry and the extension; your data folder is kept.
 Sessions created by `claude -p` or an SDK, sub-agents and conversations in temporary folders are hidden
 by default (*Tout afficher* shows them).
 
+### Save the desktop and restart
+
+**Pin Session Dock to the taskbar**, then right-click its button: the task *Sauvegarder l'état et
+redémarrer* (save the state and restart) appears in the jump list. Session Dock adds this task each time
+its window starts.
+
+1. It records every visible window: position, size, maximized state, program and its command line; for
+   VS Code, the open folder and the Claude Code sessions of each window; for the Explorer, the folder
+   shown.
+2. It writes a snapshot to `%LOCALAPPDATA%\session-dock\donnees\etat-bureau.json`. This file contains
+   command lines of other programs: it stays on your disk and is never shown (outputs and the action log
+   only give counts and program names).
+3. It asks **once** for confirmation (counts only), then restarts Windows normally (`shutdown /r /t 0`,
+   never forced): an application with unsaved changes can still hold the restart back.
+4. At the next sign-in, a one-time `RunOnce` entry runs `session-dock restaurer-etat`: it waits for the
+   desktop, reopens each window at the same place, then resumes the Claude Code sessions in the right
+   VS Code windows. The snapshot is then renamed `etat-bureau.consomme.json`, so it is restored only
+   once.
+
+Limits: windows of elevated (administrator) programs and Store (UWP) apps are not saved; windows on
+other virtual desktops are not saved; consoles reopen without the commands that were running in them;
+only the active tab of each Explorer window is reopened; network drives may not be reconnected yet when
+the desktop is restored, so folders on them can fail to reopen.
+
+From a terminal: `session-dock sauver-etat --sans-redemarrer` only writes the snapshot (no prompt, no
+`RunOnce`, no restart), and `session-dock restaurer-etat --a-blanc` shows what would be reopened, without
+launching anything.
+
 ### Command line
 
 The same executable works from a terminal (it writes to the console that started it). In PowerShell, pipe it
@@ -111,6 +139,10 @@ session-dock reprendre <uuid> [--json]          resume a conversation (checked w
 session-dock ouvrir <folder>                    open a folder in VS Code
 session-dock fermer <extension host pid>        ask the companion to close ONE idle window
 session-dock exporter                           readable JSON copy of the catalogue
+session-dock sauver-et-redemarrer               save the desktop, confirm, restart (the jump list task)
+session-dock sauver-etat [--sans-redemarrer]    same; with the option, write the snapshot only
+session-dock restaurer-etat [--a-blanc]         reopen the saved windows (run once by RunOnce);
+                                                --a-blanc: show the plan only
 session-dock version
 ```
 

@@ -1,5 +1,9 @@
 //! Ligne de commande sur un jeu synthétique : liste sans titre ni message, refus motivés, code de
 //! sortie. Aucun appel à VS Code : `--code-exe` désigne un fichier absent.
+//!
+//! Sauvegarde et restauration du bureau : jamais de vrai redémarrage (`--sans-redemarrer`), jamais la
+//! vraie clé RunOnce (`--cle-runonce` vers une base de test), jamais de restauration réelle (dossier
+//! vide, ou `--a-blanc` sur un instantané synthétique dont l'exe n'existe pas).
 
 use std::fs;
 use std::path::Path;
@@ -131,4 +135,172 @@ fn refus_et_codes_de_sortie() {
     let j = fs::read_to_string(t.path().join("donnees").join("journal-actions.jsonl"))
         .unwrap_or_default();
     assert!(!j.contains("TITRE-FACTICE") && !j.contains("MESSAGE-SECRET-FACTICE"));
+}
+
+#[test]
+fn aide_cite_les_commandes_du_bureau() {
+    let t = tempfile::tempdir().unwrap();
+    let o = session_dock(t.path(), &["--help"]);
+    assert!(o.status.success());
+    let s = String::from_utf8_lossy(&o.stdout);
+    for c in [
+        "sauver-et-redemarrer",
+        "sauver-etat",
+        "--sans-redemarrer",
+        "restaurer-etat",
+        "--a-blanc",
+        "--cle-runonce",
+    ] {
+        assert!(s.contains(c), "{c} absent de l'aide");
+    }
+}
+
+/// Les noms tapés par la liste de raccourcis et par RunOnce sont ceux que la ligne de commande comprend.
+#[cfg(windows)]
+#[test]
+fn arguments_de_la_liste_de_raccourcis_et_de_runonce() {
+    assert_eq!(session_dock::liste_sauts::ARG_TACHE, "sauver-et-redemarrer");
+    assert_eq!(session_dock::redemarrage::ARG_RESTAURER, "restaurer-etat");
+}
+
+#[cfg(windows)]
+#[test]
+fn restaurer_sans_instantane_rien_a_restaurer() {
+    use session_dock::bureau;
+    let t = tempfile::tempdir().unwrap();
+    let o = session_dock(t.path(), &["restaurer-etat"]);
+    assert!(
+        o.status.success(),
+        "code {:?} : {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("rien à restaurer"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let donnees = t.path().join("donnees");
+    assert!(!bureau::chemin(&donnees).exists());
+    assert!(!bureau::chemin_consomme(&donnees).exists());
+}
+
+/// `HKCU\<base>` existe-t-elle ? (`reg.exe` : code 0 si la clé existe)
+#[cfg(windows)]
+fn cle_hkcu_existe(base: &str) -> bool {
+    Command::new("reg")
+        .args(["query", &format!(r"HKCU\{base}")])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Capture du vrai bureau (lecture seule) écrite dans un dossier temporaire : instantané version 1,
+/// aucune clé RunOnce, ni titre de fenêtre ni ligne de commande dans les sorties. Les messages d'échec
+/// ne citent que des compteurs (le bureau de l'utilisateur n'apparaît jamais dans le rapport de test).
+#[cfg(windows)]
+#[test]
+fn sauver_etat_sans_redemarrer_ecrit_un_instantane_sans_titre() {
+    use session_dock::bureau;
+    let t = tempfile::tempdir().unwrap();
+    let base = format!(r"Software\session-dock-test-cli-{}", std::process::id());
+    let o = session_dock(
+        t.path(),
+        &["sauver-etat", "--sans-redemarrer", "--cle-runonce", &base],
+    );
+    let cle_creee = cle_hkcu_existe(&base);
+    if cle_creee {
+        // nettoyage avant l'échec : seule la base de test de ce processus est visée
+        let _ = Command::new("reg")
+            .args(["delete", &format!(r"HKCU\{base}"), "/f"])
+            .output();
+    }
+    assert!(
+        o.status.success(),
+        "code {:?} : {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!cle_creee, "clé RunOnce écrite sans redémarrage demandé");
+    let donnees = t.path().join("donnees");
+    let etat = bureau::lire(&donnees)
+        .expect("instantané lisible")
+        .expect("instantané écrit");
+    assert_eq!(etat.version, 1);
+    assert!(!bureau::chemin_consomme(&donnees).exists());
+    // le chemin du dossier temporaire peut être cité : retiré avant la recherche (un titre court
+    // comme « Temp » s'y trouverait) ; titres de moins de 8 caractères ignorés (faux positifs)
+    let sorties = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+    .replace(&*t.path().to_string_lossy(), "<tmp>");
+    let fuite = |x: &str| {
+        let x = x.trim();
+        x.chars().count() >= 8 && sorties.contains(x)
+    };
+    let titres = etat.fenetres.iter().filter(|f| fuite(&f.titre)).count();
+    let lignes = etat
+        .fenetres
+        .iter()
+        .filter(|f| f.ligne_commande.as_deref().is_some_and(fuite))
+        .count();
+    assert_eq!(
+        (titres, lignes),
+        (0, 0),
+        "(titres, lignes de commande) affichés sur {} fenêtres",
+        etat.fenetres.len()
+    );
+}
+
+/// `--a-blanc` sur un instantané synthétique (jamais celui du vrai bureau) : plan avec le nom de l'exe
+/// seul, ni titre ni arguments ; rien lancé (l'exe n'existe pas), fichier ni consommé ni modifié.
+#[cfg(windows)]
+#[test]
+fn restaurer_a_blanc_affiche_le_plan_sans_consommer() {
+    use session_dock::bureau::{self, EtatBureau, FenetreSauvee, Genre, Placement, Rect};
+    let t = tempfile::tempdir().unwrap();
+    let donnees = t.path().join("donnees");
+    let mut etat = EtatBureau::vide("2026-12-15T10:00:00Z".into());
+    etat.fenetres.push(FenetreSauvee {
+        hwnd: 0x1234,
+        pid: 4242,
+        exe: r"C:\absent-session-dock\FACTICE.exe".into(),
+        ligne_commande: Some(
+            r#""C:\absent-session-dock\FACTICE.exe" --jeton ARGUMENT-FACTICE"#.into(),
+        ),
+        aumid: None,
+        titre: "TITRE-FENETRE-FACTICE".into(),
+        classe: "ClasseFactice".into(),
+        placement: Placement {
+            show_cmd: 1,
+            drapeaux: 0,
+            min: (-1, -1),
+            max: (-1, -1),
+            normal: Rect {
+                gauche: 10,
+                haut: 20,
+                droite: 410,
+                bas: 320,
+            },
+        },
+        ordre_z: 0,
+        genre: Genre::Appli,
+    });
+    bureau::ecrire(&donnees, &etat).unwrap();
+    let avant = fs::read(bureau::chemin(&donnees)).unwrap();
+    let o = session_dock(t.path(), &["restaurer-etat", "--a-blanc"]);
+    let sorties = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(o.status.success(), "code {:?} : {sorties}", o.status.code());
+    assert!(sorties.contains("FACTICE.exe"), "{sorties}");
+    assert!(!sorties.contains("TITRE-FENETRE-FACTICE"), "{sorties}");
+    assert!(!sorties.contains("ARGUMENT-FACTICE"), "{sorties}");
+    assert!(!sorties.contains("absent-session-dock"), "{sorties}");
+    assert!(!bureau::chemin_consomme(&donnees).exists());
+    assert_eq!(fs::read(bureau::chemin(&donnees)).unwrap(), avant);
 }

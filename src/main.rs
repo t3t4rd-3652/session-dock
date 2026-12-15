@@ -5,6 +5,17 @@
 //! `liste`, `fenetres`, `reprendre <uuid> [--dossier D]`, `ouvrir <dossier>`, `fermer <pid_hote>`,
 //! `exporter`, `version`. Les sorties n'affichent ni titre ni message de conversation.
 //!
+//! Sauvegarde du bureau et redémarrage (Windows, module `redemarrage`) :
+//! - `sauver-et-redemarrer` : tâche de la liste de raccourcis (`liste_sauts::ARG_TACHE`) ; capture,
+//!   instantané, une confirmation, entrée RunOnce, redémarrage standard ;
+//! - `sauver-etat [--sans-redemarrer]` : même flux ; avec l'option, instantané seul (essais) ;
+//! - `restaurer-etat [--a-blanc]` : lancé une fois par RunOnce au démarrage suivant
+//!   (`redemarrage::ARG_RESTAURER`) ; `--a-blanc` n'affiche que le plan.
+//!
+//! Ces sorties ne citent que des compteurs et des noms d'exe, jamais un titre de fenêtre ni une ligne de
+//! commande. Lancés sans console (liste de raccourcis, RunOnce), un échec s'affiche dans une boîte.
+//! La vraie clé RunOnce n'est visée que sans `--cle-runonce` (base de test des essais).
+//!
 //! Exécutable « fenêtré » (sous-système Windows) : aucune console ne s'ouvre au lancement de l'interface.
 //! La ligne de commande s'attache à la console du terminal parent (voir `attacher_console`) ; une sortie
 //! redirigée (tube, fichier) est écrite telle quelle.
@@ -13,6 +24,8 @@ use serde_json::json;
 use session_dock::config::Reglage;
 use session_dock::decouverte::Vue;
 use session_dock::moteur::{self, Moteur};
+#[cfg(windows)]
+use session_dock::redemarrage::{self, CleRunOnce};
 use session_dock::reprise::Issue;
 use session_dock::ui::{self, OptionsUi};
 use std::path::PathBuf;
@@ -28,6 +41,13 @@ Commandes :
   ouvrir <dossier>
   fermer <pid_hote>             demande de fermeture au compagnon (fenêtre au repos seulement)
   exporter                      copie lisible du catalogue
+  sauver-et-redemarrer          sauvegarde les fenêtres ouvertes, demande confirmation puis redémarre
+                                Windows (tâche de la liste de raccourcis de la barre des tâches)
+  sauver-etat [--sans-redemarrer]
+                                même flux ; --sans-redemarrer : instantané seul (ni confirmation,
+                                ni RunOnce, ni redémarrage)
+  restaurer-etat [--a-blanc]    rouvre et replace les fenêtres sauvegardées (lancé une fois par
+                                RunOnce au démarrage suivant) ; --a-blanc : plan seul, rien lancé
   version
 
 Options :
@@ -42,6 +62,7 @@ Options :
   --tout-afficher   --filtre TEXTE
   --capture FICHIER.png --taille LxH    (capture de la fenêtre, puis fermeture)
   --reglages-ouverts   --cle-demarrage BASE    (captures : menu ouvert ; clé HKCU\\BASE\\Run de test)
+  --cle-runonce BASE   (essais : clé HKCU\\BASE\\RunOnce de test au lieu de la vraie)
 ";
 
 /// `println!` sans panique : une sortie standard refermée par l'appelant (tube fermé, p. ex. PowerShell
@@ -64,8 +85,12 @@ macro_rules! erreur {
 /// Ligne de commande d'un exe fenêtré : si la sortie standard n'est pas déjà redirigée (tube, fichier),
 /// s'attache à la console du processus parent (terminal) pour que `sortie!` y écrive. Sans console
 /// parente : rien (sortie perdue, code de sortie inchangé).
+///
+/// Rend `true` si la sortie est visible quelque part (sortie redirigée ou console attachée), `false`
+/// sans console ni redirection (lancement par la liste de raccourcis ou par RunOnce) : seul ce cas
+/// affiche ses échecs dans une boîte.
 #[cfg(windows)]
-fn attacher_console() {
+fn attacher_console() -> bool {
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
     };
@@ -73,13 +98,17 @@ fn attacher_console() {
     unsafe {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
         if h.is_null() || h as isize == -1 {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+            AttachConsole(ATTACH_PARENT_PROCESS) != 0
+        } else {
+            true
         }
     }
 }
 
 #[cfg(not(windows))]
-fn attacher_console() {}
+fn attacher_console() -> bool {
+    true
+}
 
 struct Args {
     reglage: Reglage,
@@ -87,6 +116,12 @@ struct Args {
     commande: Vec<String>,
     json: bool,
     dossier: Option<String>,
+    /// `sauver-etat --sans-redemarrer` : instantané seul.
+    sans_redemarrer: bool,
+    /// `restaurer-etat --a-blanc` : plan seul.
+    a_blanc: bool,
+    /// `--cle-runonce BASE` : clé `HKCU\BASE\RunOnce` de test au lieu de la vraie.
+    cle_runonce: Option<String>,
 }
 
 fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -96,6 +131,9 @@ fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         commande: Vec::new(),
         json: false,
         dossier: None,
+        sans_redemarrer: false,
+        a_blanc: false,
+        cle_runonce: None,
     };
     let valeur = |it: &mut dyn Iterator<Item = String>, o: &str| {
         it.next()
@@ -143,6 +181,9 @@ fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--json" => a.json = true,
             "--dossier" => a.dossier = Some(valeur(&mut it, &x)?),
+            "--sans-redemarrer" => a.sans_redemarrer = true,
+            "--a-blanc" => a.a_blanc = true,
+            "--cle-runonce" => a.cle_runonce = Some(valeur(&mut it, &x)?),
             "-h" | "--help" | "aide" => a.commande = vec!["aide".into()],
             _ if x.starts_with("--") => return Err(format!("option inconnue : {x}")),
             _ => a.commande.push(x),
@@ -203,9 +244,7 @@ fn liste(v: &Vue, json: bool, tout: bool) {
 fn principal() -> Result<ExitCode, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // avant toute sortie, y compris les erreurs d'options (`erreur : …`)
-    if !args.is_empty() {
-        attacher_console();
-    }
+    let sortie_visible = args.is_empty() || attacher_console();
     let a = analyser(args.into_iter())?;
     let cmd: Vec<&str> = a.commande.iter().map(String::as_str).collect();
     if cmd.is_empty() {
@@ -347,10 +386,65 @@ fn principal() -> Result<ExitCode, String> {
             sortie!("{}", f.display());
             Ok(ExitCode::SUCCESS)
         }
+        // tâche de la liste de raccourcis, ou la même chose tapée dans un terminal
+        #[cfg(windows)]
+        [c] if *c == session_dock::liste_sauts::ARG_TACHE || *c == "sauver-etat" => {
+            let r = std::env::current_exe()
+                .map_err(|e| format!("chemin de l'exe illisible ({:?})", e.kind()))
+                .and_then(|exe| {
+                    redemarrage::sauver_et_redemarrer(
+                        &sources,
+                        &exe,
+                        &cle_runonce(a.cle_runonce.as_deref()),
+                        !a.sans_redemarrer,
+                    )
+                });
+            Ok(issue_bureau(r, sortie_visible))
+        }
+        // lancé par RunOnce au démarrage suivant
+        #[cfg(windows)]
+        [c] if *c == redemarrage::ARG_RESTAURER => Ok(issue_bureau(
+            redemarrage::restaurer(&sources, a.a_blanc),
+            sortie_visible,
+        )),
+        #[cfg(not(windows))]
+        ["sauver-et-redemarrer" | "sauver-etat" | "restaurer-etat"] => {
+            let _ = sortie_visible;
+            Err("commande disponible sous Windows seulement".into())
+        }
         _ => Err(format!(
             "commande inconnue : {}\n\n{AIDE}",
             a.commande.join(" ")
         )),
+    }
+}
+
+/// Clé RunOnce visée : la vraie, sauf `--cle-runonce BASE` (essais).
+#[cfg(windows)]
+fn cle_runonce(base: Option<&str>) -> CleRunOnce {
+    match base {
+        Some(b) => CleRunOnce::sous(b),
+        None => CleRunOnce::windows(),
+    }
+}
+
+/// Issue d'un flux de sauvegarde ou de restauration du bureau : message (compteurs, noms d'exe) sur la
+/// sortie, code 0 ; échec sur la sortie d'erreur, code 1, et dans une boîte quand aucune sortie n'est
+/// visible (lancement par la liste de raccourcis ou par RunOnce, sans console).
+#[cfg(windows)]
+fn issue_bureau(r: Result<String, String>, sortie_visible: bool) -> ExitCode {
+    match r {
+        Ok(m) => {
+            sortie!("{m}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            erreur!("échec : {e}");
+            if !sortie_visible {
+                redemarrage::afficher_erreur(&e);
+            }
+            ExitCode::from(1)
+        }
     }
 }
 

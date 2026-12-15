@@ -2752,6 +2752,31 @@ fn cles_demarrage(o: &OptionsUi) -> crate::demarrage::Cles {
     }
 }
 
+/// Pose la liste de raccourcis de la barre des tâches (tâche « Sauvegarder l'état et redémarrer ») dans
+/// un fil d'arrière-plan : jamais bloquante ; un échec (étape et code, sans chemin) n'est que journalisé.
+#[cfg(windows)]
+fn poser_liste_sauts(donnees: std::path::PathBuf) {
+    let journaliser = |donnees: &std::path::Path, detail: String| {
+        let mut e = Entree::nouvelle("liste-sauts", "echec");
+        e.details = vec![detail];
+        let _ = crate::journal::Journal::nouveau(donnees).ecrire(&e);
+    };
+    let d = donnees.clone();
+    let fil = std::thread::Builder::new()
+        .name("liste-sauts".into())
+        .spawn(move || {
+            let r = std::env::current_exe()
+                .map_err(|e| format!("chemin de l'exe illisible ({:?})", e.kind()))
+                .and_then(|exe| crate::liste_sauts::poser(&exe));
+            if let Err(m) = r {
+                journaliser(&d, m);
+            }
+        });
+    if let Err(e) = fil {
+        journaliser(&donnees, format!("fil non créé ({:?})", e.kind()));
+    }
+}
+
 /// Lance l'interface.
 pub fn lancer(sources: Sources, options: OptionsUi) -> Result<(), String> {
     // déjà ouvert (souvent masqué dans la zone de notification) : on réaffiche cette fenêtre-là
@@ -2762,6 +2787,11 @@ pub fn lancer(sources: Sources, options: OptionsUi) -> Result<(), String> {
         && crate::zone_notification::reveiller_instance(pid, !options.reduit)
     {
         return Ok(());
+    }
+    // liste de raccourcis : pas pendant une capture (essais, jeu de démonstration)
+    #[cfg(windows)]
+    if options.capture.is_none() {
+        poser_liste_sauts(sources.donnees.clone());
     }
     let (l, h) = options.taille.unwrap_or((1180.0, 760.0));
     let mut vp = egui::ViewportBuilder::default()
