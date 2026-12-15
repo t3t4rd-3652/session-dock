@@ -88,6 +88,9 @@ pub struct InfosFenetre {
     pub eleve: bool,
     /// Fenêtre de notre propre processus.
     pub processus_courant: bool,
+    /// Voilée parce qu'elle est sur un autre bureau virtuel (`IVirtualDesktopManager`) : comptée
+    /// comme écartée au lieu d'être ignorée, pour que la confirmation le dise.
+    pub autre_bureau: bool,
 }
 
 /// Sort d'une fenêtre de premier niveau.
@@ -112,7 +115,7 @@ fn dans(liste: &[&str], x: &str) -> bool {
 /// Fenêtre qui n'est pas une « vraie » fenêtre d'application pour l'utilisateur.
 fn est_ignoree(i: &InfosFenetre) -> bool {
     let outil = i.styles_etendus & WS_EX_TOOLWINDOW != 0 && i.styles_etendus & WS_EX_APPWINDOW == 0;
-    !i.visible || i.voilee || i.proprietaire || outil || i.titre_vide
+    !i.visible || (i.voilee && !i.autre_bureau) || i.proprietaire || outil || i.titre_vide
 }
 
 /// Filtre de la capture (fonction pure).
@@ -135,6 +138,9 @@ pub fn decider(i: &InfosFenetre) -> Decision {
     }
     if egal(classe, CLASSE_UWP) {
         return Decision::Ecarter(RaisonEcart::Uwp);
+    }
+    if i.voilee && i.autre_bureau {
+        return Decision::Ecarter(RaisonEcart::AutreBureau);
     }
     if i.eleve {
         return Decision::Ecarter(RaisonEcart::Eleve);
@@ -553,6 +559,40 @@ mod win {
         String::from_utf16_lossy(&t[..(n.max(0) as usize).min(t.len())])
     }
 
+    /// Bureaux virtuels (`IVirtualDesktopManager`, COM) ; sans service, toute fenêtre voilée reste
+    /// ignorée. Champs dans l'ordre de libération : l'interface avant `CoUninitialize`.
+    struct Bureaux {
+        gestionnaire: Option<windows::Win32::UI::Shell::IVirtualDesktopManager>,
+        _com: Option<crate::explorateur::Com>,
+    }
+
+    impl Bureaux {
+        fn ouvrir() -> Bureaux {
+            use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+            use windows::Win32::UI::Shell::VirtualDesktopManager;
+            let com = crate::explorateur::Com::initialiser();
+            // SAFETY : COM initialisé sur ce fil (ou déjà en MTA) ; CLSID public de Windows.
+            let gestionnaire = com.as_ref().and_then(|_| {
+                unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }.ok()
+            });
+            Bureaux {
+                gestionnaire,
+                _com: com,
+            }
+        }
+
+        /// Fenêtre sur un autre bureau virtuel que le bureau courant (faux si on ne sait pas).
+        fn autre_bureau(&self, h: HWND) -> bool {
+            let Some(g) = &self.gestionnaire else {
+                return false;
+            };
+            // SAFETY : lecture sur un handle éventuellement disparu (erreur rendue, pas d'effet).
+            unsafe { g.IsWindowOnCurrentVirtualDesktop(windows::Win32::Foundation::HWND(h)) }
+                .map(|sur_courant| !sur_courant.as_bool())
+                .unwrap_or(false)
+        }
+    }
+
     fn voilee(h: HWND) -> bool {
         let mut v = 0u32;
         // SAFETY : `v` de 4 octets, vivant pendant l'appel.
@@ -566,6 +606,7 @@ mod win {
     /// fenêtres ignorées ne coûtent aucune ouverture de processus.
     pub fn examiner(procs: &mut Processus) -> Vec<Examinee> {
         let courant = std::process::id();
+        let bureaux = Bureaux::ouvrir();
         let mut sortie = Vec::new();
         for hwnd in tous_les_hwnd() {
             let h = hwnd as HWND;
@@ -583,9 +624,11 @@ mod win {
                 continue;
             }
             let titre = titre(h);
+            let est_voilee = voilee(h);
             let mut infos = InfosFenetre {
                 visible,
-                voilee: voilee(h),
+                voilee: est_voilee,
+                autre_bureau: est_voilee && bureaux.autre_bureau(h),
                 proprietaire,
                 styles_etendus: styles,
                 classe: classe(h),
@@ -707,7 +750,30 @@ mod tests {
             nom_exe: Some("notepad.exe".into()),
             eleve: false,
             processus_courant: false,
+            autre_bureau: false,
         }
+    }
+
+    #[test]
+    fn autre_bureau_virtuel_ecartee_et_comptee() {
+        let autre = |f: fn(&mut InfosFenetre)| {
+            avec(|i| {
+                i.voilee = true;
+                i.autre_bureau = true;
+                f(i);
+            })
+        };
+        assert_eq!(autre(|_| {}), Decision::Ecarter(RaisonEcart::AutreBureau));
+        // Les filtres de « vraie » fenêtre s'appliquent encore : possédée ou sans titre → ignorée.
+        assert_eq!(autre(|i| i.proprietaire = true), Decision::Ignorer);
+        assert_eq!(autre(|i| i.titre_vide = true), Decision::Ignorer);
+        // Classes système et UWP gardent leur raison propre.
+        assert_eq!(
+            autre(|i| i.classe = CLASSE_UWP.into()),
+            Decision::Ecarter(RaisonEcart::Uwp)
+        );
+        // Voilée sur le bureau courant (appli suspendue…) : ignorée comme avant.
+        assert_eq!(avec(|i| i.voilee = true), Decision::Ignorer);
     }
 
     fn avec(f: impl FnOnce(&mut InfosFenetre)) -> Decision {

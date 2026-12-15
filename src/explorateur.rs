@@ -158,12 +158,12 @@ pub fn ouvrir(dossier: &str) -> io::Result<()> {
 
 /// COM initialisé (STA) pour la durée de vie de la valeur. `CoUninitialize` seulement si notre appel
 /// a réussi (`S_OK` ou `S_FALSE`) ; un fil déjà en MTA (`RPC_E_CHANGED_MODE`) garde son initialisation.
-struct Com {
+pub(crate) struct Com {
     a_liberer: bool,
 }
 
 impl Com {
-    fn initialiser() -> Option<Com> {
+    pub(crate) fn initialiser() -> Option<Com> {
         // SAFETY : appel sans pointeur (réservé = None) ; équilibré par `CoUninitialize` dans `drop`
         // seulement en cas de succès.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };

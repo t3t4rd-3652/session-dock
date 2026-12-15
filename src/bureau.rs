@@ -106,6 +106,8 @@ pub enum RaisonEcart {
     Systeme,
     /// Exe illisible (processus disparu, accès refusé).
     ExeInconnu,
+    /// Fenêtre d'un autre bureau virtuel : non replaçable depuis le bureau courant.
+    AutreBureau,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

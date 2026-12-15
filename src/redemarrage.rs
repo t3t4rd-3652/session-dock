@@ -483,11 +483,27 @@ fn sauver_avec(
     }
     if !confirmer(&message_confirmation(&resume)) {
         // Une valeur RunOnce restée d'un redémarrage précédent bloqué restaurerait cet état refusé.
-        let mut details = vec![resume.clone()];
         if let Err(r) = retirer_runonce(cle) {
-            details.push(format!("valeur RunOnce non retirée : {r}"));
+            let m = format!(
+                "redémarrage annulé, mais la valeur RunOnce d'un redémarrage précédent n'a pas pu être \
+                 retirée ({r}) : cet état serait restauré au prochain démarrage ({resume})"
+            );
+            noter(
+                &sources.donnees,
+                action,
+                "annule-runonce-reste",
+                vec![m.clone()],
+                debut,
+            );
+            return Err(m);
         }
-        noter(&sources.donnees, action, "annule", details, debut);
+        noter(
+            &sources.donnees,
+            action,
+            "annule",
+            vec![resume.clone()],
+            debut,
+        );
         return Ok(format!(
             "redémarrage annulé : instantané gardé, aucune restauration programmée ({resume})"
         ));
@@ -1321,7 +1337,20 @@ mod tests {
         let racine = std::env::temp_dir().join("sd-P1.6a");
         let nom = format!("essai-{}", std::process::id());
         let dossier = racine.join(&nom);
-        let s = sources(&racine);
+        let propres = racine.join(format!("donnees-{}", std::process::id()));
+        let s = sources(&propres);
+        // Nettoyage par chemins exacts, même si l'essai échoue : dossier d'essai, données propres au
+        // pid, puis la racine si elle est vide.
+        struct Nettoyage(Vec<PathBuf>, PathBuf);
+        impl Drop for Nettoyage {
+            fn drop(&mut self) {
+                for d in &self.0 {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                let _ = std::fs::remove_dir(&self.1);
+            }
+        }
+        let _nettoyage = Nettoyage(vec![dossier.clone(), propres.clone()], racine.clone());
         std::fs::create_dir_all(&dossier).unwrap();
         std::fs::create_dir_all(&s.donnees).unwrap();
         for c in [
@@ -1469,10 +1498,6 @@ mod tests {
              fenêtres restantes {restantes}, msinfo32 vivant {}",
             msinfo32_vivant()
         );
-        // Nettoyage par chemins exacts : dossier d'essai, données, puis la racine si elle est vide.
-        let _ = std::fs::remove_dir_all(&dossier);
-        let _ = std::fs::remove_dir_all(&s.donnees);
-        let _ = std::fs::remove_dir(&racine);
         assert_eq!(egaux, 2, "placement relu différent");
         assert!(consomme, "instantané non consommé");
         assert!(

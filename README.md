@@ -121,7 +121,7 @@ its window starts.
    hours before Windows started is then considered stale: nothing is reopened and it is set aside.
 
 Limits: windows of elevated (administrator) programs and Store (UWP) apps are not saved; windows on
-other virtual desktops are not saved; consoles reopen without the commands that were running in them;
+other virtual desktops are not saved (they are counted as left out in the confirmation); consoles reopen without the commands that were running in them;
 only the active tab of each Explorer window is reopened; network drives may not be reconnected yet when
 the desktop is restored, so folders on them can fail to reopen.
 
