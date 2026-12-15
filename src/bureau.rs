@@ -123,6 +123,10 @@ pub struct EtatBureau {
     pub pris_le: String,
     pub fenetres: Vec<FenetreSauvee>,
     pub ecartees: Vec<Ecartee>,
+    /// Sessions Claude vivantes au moment de la capture qu'aucune fenêtre sauvegardée ne porte
+    /// (p. ex. fenêtre VS Code sans dossier publié) : reprises sans placement à la restauration.
+    #[serde(default)]
+    pub sessions_orphelines: Vec<SessionSauvee>,
 }
 
 impl EtatBureau {
@@ -132,6 +136,7 @@ impl EtatBureau {
             pris_le,
             fenetres: Vec::new(),
             ecartees: Vec::new(),
+            sessions_orphelines: Vec::new(),
         }
     }
 }
