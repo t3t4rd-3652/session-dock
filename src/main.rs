@@ -403,10 +403,17 @@ fn principal() -> Result<ExitCode, String> {
         }
         // lancé par RunOnce au démarrage suivant
         #[cfg(windows)]
-        [c] if *c == redemarrage::ARG_RESTAURER => Ok(issue_bureau(
-            redemarrage::restaurer(&sources, a.a_blanc),
-            sortie_visible,
-        )),
+        [c] if *c == redemarrage::ARG_RESTAURER => {
+            let r = redemarrage::restaurer_detaille(&sources, a.a_blanc);
+            // Sans console (RunOnce) : une restauration incomplète s'affiche dans une boîte (compteurs et
+            // noms d'exe seulement), une restauration complète va au journal seul.
+            if let Ok((m, true)) = &r
+                && !sortie_visible
+            {
+                redemarrage::afficher_avertissement(m);
+            }
+            Ok(issue_bureau(r.map(|(m, _)| m), sortie_visible))
+        }
         #[cfg(not(windows))]
         ["sauver-et-redemarrer" | "sauver-etat" | "restaurer-etat"] => {
             let _ = sortie_visible;

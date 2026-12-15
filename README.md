@@ -115,7 +115,10 @@ its window starts.
 4. At the next sign-in, a one-time `RunOnce` entry runs `session-dock restaurer-etat`: it waits for the
    desktop, reopens each window at the same place, then resumes the Claude Code sessions in the right
    VS Code windows. The snapshot is then renamed `etat-bureau.consomme.json`, so it is restored only
-   once.
+   once. If some windows could not be reopened or put back in place, a message box lists the counts
+   and program names; a complete restore only writes to the action log.
+5. If the restart was cancelled or blocked, the `RunOnce` entry stays; a snapshot taken more than two
+   hours before Windows started is then considered stale: nothing is reopened and it is set aside.
 
 Limits: windows of elevated (administrator) programs and Store (UWP) apps are not saved; windows on
 other virtual desktops are not saved; consoles reopen without the commands that were running in them;

@@ -261,6 +261,12 @@ pub fn afficher_erreur(message: &str) {
     boite(message, MB_OK | MB_ICONERROR);
 }
 
+/// Boîte d'avertissement (restauration incomplète au démarrage, sans console).
+pub fn afficher_avertissement(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK};
+    boite(message, MB_OK | MB_ICONWARNING);
+}
+
 /// `shutdown.exe /r /t 0` (jamais `/f`), code de sortie vérifié. Sous `cfg(test)` (tests unitaires de
 /// la bibliothèque) : erreur, rien n'est lancé.
 pub fn redemarrer() -> Result<(), String> {
@@ -546,20 +552,30 @@ fn barre_des_taches() -> bool {
 /// marqué consommé, journal (compteurs), récapitulatif. Instantané non marqué consommé : erreur (avec
 /// le récapitulatif), car il serait restauré de nouveau.
 pub fn restaurer(sources: &config::Sources, a_blanc: bool) -> Result<String, String> {
+    restaurer_detaille(sources, a_blanc).map(|(m, _)| m)
+}
+
+/// Comme [`restaurer`], avec en plus `true` quand la restauration est incomplète (au moins une fenêtre
+/// rouverte mais non placée, ou non restaurée) : l'appelant sans console l'affiche alors dans une boîte.
+pub fn restaurer_detaille(
+    sources: &config::Sources,
+    a_blanc: bool,
+) -> Result<(String, bool), String> {
     let debut = Instant::now();
     let Some(etat) = bureau::lire(&sources.donnees)? else {
-        return Ok(RIEN_A_RESTAURER.into());
+        return Ok((RIEN_A_RESTAURER.into(), false));
     };
     let est_perime = perime(&etat.pris_le, heure_demarrage());
     if a_blanc {
         let p = plan(&etat);
-        return Ok(if est_perime {
+        let p = if est_perime {
             format!(
                 "{p}\ninstantané périmé : pris avant un redémarrage annulé, il ne serait pas restauré"
             )
         } else {
             p
-        });
+        };
+        return Ok((p, false));
     }
     if est_perime {
         let consomme = bureau::marquer_consomme(&sources.donnees);
@@ -571,7 +587,7 @@ pub fn restaurer(sources: &config::Sources, a_blanc: bool) -> Result<String, Str
         let message =
             "instantané périmé (redémarrage annulé ou bloqué après la sauvegarde) : rien rouvert";
         return match consomme {
-            Ok(()) => Ok(message.into()),
+            Ok(()) => Ok((message.into(), false)),
             Err(e) => Err(format!("{message} ; instantané non marqué consommé ({e})")),
         };
     }
@@ -615,7 +631,7 @@ pub fn restaurer(sources: &config::Sources, a_blanc: bool) -> Result<String, Str
     }
     noter(&sources.donnees, ARG_RESTAURER, resultat, details, debut);
     match consomme {
-        Ok(()) => Ok(recap),
+        Ok(()) => Ok((recap, p + n > 0)),
         Err(e) => Err(format!(
             "{recap}\ninstantané non marqué consommé ({e}) : il serait restauré de nouveau"
         )),
