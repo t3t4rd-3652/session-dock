@@ -155,11 +155,14 @@ fn aide_cite_les_commandes_du_bureau() {
     }
 }
 
-/// Les noms tapés par la liste de raccourcis et par RunOnce sont ceux que la ligne de commande comprend.
+/// Les noms passés par le menu de l'icône et par RunOnce sont ceux que la ligne de commande comprend.
 #[cfg(windows)]
 #[test]
-fn arguments_de_la_liste_de_raccourcis_et_de_runonce() {
-    assert_eq!(session_dock::liste_sauts::ARG_TACHE, "sauver-et-redemarrer");
+fn arguments_du_menu_et_de_runonce() {
+    assert_eq!(
+        session_dock::redemarrage::ARG_SAUVER,
+        "sauver-et-redemarrer"
+    );
     assert_eq!(session_dock::redemarrage::ARG_RESTAURER, "restaurer-etat");
 }
 

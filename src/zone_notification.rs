@@ -135,17 +135,46 @@ pub fn reveiller_instance(pid: u32, montrer: bool) -> bool {
     }
 }
 
-/// Pose l'icône dans la zone de notification.
-pub fn creer(ctx: egui::Context, hwnd: isize) -> Result<Zone, String> {
+/// Libellé de l'entrée du menu qui sauvegarde l'état du bureau puis redémarre Windows.
+pub const LIBELLE_SAUVER: &str = "Sauvegarder l'état et redémarrer";
+
+/// Lance `"<exe>" sauver-et-redemarrer --donnees <D>` dans un processus à part : la capture, la boîte de
+/// confirmation et le redémarrage ne bloquent pas l'interface. Un échec de lancement est journalisé.
+#[cfg(windows)]
+fn lancer_sauvegarde(donnees: &std::path::Path) {
+    let r = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg(crate::redemarrage::ARG_SAUVER)
+            .arg("--donnees")
+            .arg(donnees)
+            .spawn()
+    });
+    if let Err(e) = r {
+        let mut entree = crate::journal::Entree::nouvelle(crate::redemarrage::ARG_SAUVER, "echec");
+        entree.details = vec![format!("lancement impossible ({:?})", e.kind())];
+        let _ = crate::journal::Journal::nouveau(donnees).ecrire(&entree);
+    }
+}
+
+/// Pose l'icône dans la zone de notification. `donnees` : dossier de données de cette instance, passé
+/// au processus de sauvegarde.
+pub fn creer(ctx: egui::Context, hwnd: isize, donnees: std::path::PathBuf) -> Result<Zone, String> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let i = crate::apparence::icone_fenetre().ok_or("icône illisible")?;
     let icone = tray_icon::Icon::from_rgba(i.rgba, i.width, i.height).map_err(|e| e.to_string())?;
     let ouvrir = MenuItem::new("Ouvrir Session Dock", true, None);
+    let sauver = MenuItem::new(LIBELLE_SAUVER, cfg!(windows), None);
     let quitter_item = MenuItem::new("Quitter", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&ouvrir, &PredefinedMenuItem::separator(), &quitter_item])
-        .map_err(|e| e.to_string())?;
+    menu.append_items(&[
+        &ouvrir,
+        &PredefinedMenuItem::separator(),
+        &sauver,
+        &PredefinedMenuItem::separator(),
+        &quitter_item,
+    ])
+    .map_err(|e| e.to_string())?;
     let icone = TrayIconBuilder::new()
         .with_tooltip(TITRE)
         .with_icon(icone)
@@ -172,8 +201,9 @@ pub fn creer(ctx: egui::Context, hwnd: isize) -> Result<Zone, String> {
             c2.request_repaint();
         }
     }));
-    let (id_ouvrir, id_quitter, q2) = (
+    let (id_ouvrir, id_sauver, id_quitter, q2) = (
         ouvrir.id().clone(),
+        sauver.id().clone(),
         quitter_item.id().clone(),
         quitter.clone(),
     );
@@ -181,6 +211,11 @@ pub fn creer(ctx: egui::Context, hwnd: isize) -> Result<Zone, String> {
         if e.id == id_ouvrir {
             win::afficher(hwnd);
             ctx.request_repaint();
+        } else if e.id == id_sauver {
+            #[cfg(windows)]
+            lancer_sauvegarde(&donnees);
+            #[cfg(not(windows))]
+            let _ = &donnees;
         } else if e.id == id_quitter {
             q2.store(true, Ordering::SeqCst);
             win::fermer(hwnd);

@@ -571,7 +571,9 @@ impl Appli {
         #[cfg(not(windows))]
         let hwnd: Option<isize> = None;
         #[cfg(windows)]
-        let zone = hwnd.and_then(|h| crate::zone_notification::creer(cc.egui_ctx.clone(), h).ok());
+        let zone = hwnd.and_then(|h| {
+            crate::zone_notification::creer(cc.egui_ctx.clone(), h, donnees.clone()).ok()
+        });
         // démarrage réduit : voilée tout de suite, masquée après la 1re image (qu'eframe montre de
         // force) ; sans icône possible, la fenêtre s'ouvre normalement pour ne pas rester introuvable
         #[cfg(windows)]
@@ -2752,10 +2754,11 @@ fn cles_demarrage(o: &OptionsUi) -> crate::demarrage::Cles {
     }
 }
 
-/// Pose la liste de raccourcis de la barre des tâches (tâche « Sauvegarder l'état et redémarrer ») dans
-/// un fil d'arrière-plan : jamais bloquante ; un échec (étape et code, sans chemin) n'est que journalisé.
+/// Retire la liste de raccourcis du bouton de la barre des tâches qu'une version précédente posait (la
+/// commande est désormais dans le menu de l'icône près de l'horloge), dans un fil d'arrière-plan : jamais
+/// bloquant ; un échec (étape et code, sans chemin) n'est que journalisé.
 #[cfg(windows)]
-fn poser_liste_sauts(donnees: std::path::PathBuf) {
+fn retirer_liste_sauts(donnees: std::path::PathBuf) {
     let journaliser = |donnees: &std::path::Path, detail: String| {
         let mut e = Entree::nouvelle("liste-sauts", "echec");
         e.details = vec![detail];
@@ -2765,10 +2768,7 @@ fn poser_liste_sauts(donnees: std::path::PathBuf) {
     let fil = std::thread::Builder::new()
         .name("liste-sauts".into())
         .spawn(move || {
-            let r = std::env::current_exe()
-                .map_err(|e| format!("chemin de l'exe illisible ({:?})", e.kind()))
-                .and_then(|exe| crate::liste_sauts::poser(&exe));
-            if let Err(m) = r {
+            if let Err(m) = crate::liste_sauts::retirer() {
                 journaliser(&d, m);
             }
         });
@@ -2788,10 +2788,10 @@ pub fn lancer(sources: Sources, options: OptionsUi) -> Result<(), String> {
     {
         return Ok(());
     }
-    // liste de raccourcis : pas pendant une capture (essais, jeu de démonstration)
+    // ancienne liste de raccourcis retirée : pas pendant une capture (essais, jeu de démonstration)
     #[cfg(windows)]
     if options.capture.is_none() {
-        poser_liste_sauts(sources.donnees.clone());
+        retirer_liste_sauts(sources.donnees.clone());
     }
     let (l, h) = options.taille.unwrap_or((1180.0, 760.0));
     let mut vp = egui::ViewportBuilder::default()

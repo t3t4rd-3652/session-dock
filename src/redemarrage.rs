@@ -31,6 +31,9 @@ use crate::{capture_bureau, chemins, config, explorateur};
 
 /// Nom de la valeur posée sous la clé RunOnce.
 pub const VALEUR_RUNONCE: &str = "Session Dock - restaurer";
+/// Sous-commande lancée par l'entrée « Sauvegarder l'état et redémarrer » du menu de l'icône près de
+/// l'horloge.
+pub const ARG_SAUVER: &str = "sauver-et-redemarrer";
 /// Sous-commande lancée par RunOnce au démarrage suivant.
 pub const ARG_RESTAURER: &str = "restaurer-etat";
 

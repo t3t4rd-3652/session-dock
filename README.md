@@ -100,9 +100,8 @@ by default (*Tout afficher* shows them).
 
 ### Save the desktop and restart
 
-**Pin Session Dock to the taskbar**, then right-click its button: the task *Sauvegarder l'état et
-redémarrer* (save the state and restart) appears in the jump list. Session Dock adds this task each time
-its window starts.
+Right-click the Session Dock icon next to the clock (notification area) and choose *Sauvegarder l'état
+et redémarrer* (save the state and restart).
 
 1. It records every visible window: position, size, maximized state, program and its command line; for
    VS Code, the open folder and the Claude Code sessions of each window; for the Explorer, the folder
@@ -142,7 +141,7 @@ session-dock reprendre <uuid> [--json]          resume a conversation (checked w
 session-dock ouvrir <folder>                    open a folder in VS Code
 session-dock fermer <extension host pid>        ask the companion to close ONE idle window
 session-dock exporter                           readable JSON copy of the catalogue
-session-dock sauver-et-redemarrer               save the desktop, confirm, restart (the jump list task)
+session-dock sauver-et-redemarrer               save the desktop, confirm, restart (the menu entry)
 session-dock sauver-etat [--sans-redemarrer]    same; with the option, write the snapshot only
 session-dock restaurer-etat [--a-blanc]         reopen the saved windows (run once by RunOnce);
                                                 --a-blanc: show the plan only

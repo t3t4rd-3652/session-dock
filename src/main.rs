@@ -6,14 +6,14 @@
 //! `exporter`, `version`. Les sorties n'affichent ni titre ni message de conversation.
 //!
 //! Sauvegarde du bureau et redémarrage (Windows, module `redemarrage`) :
-//! - `sauver-et-redemarrer` : tâche de la liste de raccourcis (`liste_sauts::ARG_TACHE`) ; capture,
+//! - `sauver-et-redemarrer` : entrée du menu de l'icône près de l'horloge (`redemarrage::ARG_SAUVER`) ; capture,
 //!   instantané, une confirmation, entrée RunOnce, redémarrage standard ;
 //! - `sauver-etat [--sans-redemarrer]` : même flux ; avec l'option, instantané seul (essais) ;
 //! - `restaurer-etat [--a-blanc]` : lancé une fois par RunOnce au démarrage suivant
 //!   (`redemarrage::ARG_RESTAURER`) ; `--a-blanc` n'affiche que le plan.
 //!
 //! Ces sorties ne citent que des compteurs et des noms d'exe, jamais un titre de fenêtre ni une ligne de
-//! commande. Lancés sans console (liste de raccourcis, RunOnce), un échec s'affiche dans une boîte.
+//! commande. Lancés sans console (menu de l'icône, RunOnce), un échec s'affiche dans une boîte.
 //! La vraie clé RunOnce n'est visée que sans `--cle-runonce` (base de test des essais).
 //!
 //! Exécutable « fenêtré » (sous-système Windows) : aucune console ne s'ouvre au lancement de l'interface.
@@ -42,7 +42,7 @@ Commandes :
   fermer <pid_hote>             demande de fermeture au compagnon (fenêtre au repos seulement)
   exporter                      copie lisible du catalogue
   sauver-et-redemarrer          sauvegarde les fenêtres ouvertes, demande confirmation puis redémarre
-                                Windows (tâche de la liste de raccourcis de la barre des tâches)
+                                Windows (entrée du menu de l'icône près de l'horloge)
   sauver-etat [--sans-redemarrer]
                                 même flux ; --sans-redemarrer : instantané seul (ni confirmation,
                                 ni RunOnce, ni redémarrage)
@@ -87,7 +87,7 @@ macro_rules! erreur {
 /// parente : rien (sortie perdue, code de sortie inchangé).
 ///
 /// Rend `true` si la sortie est visible quelque part (sortie redirigée ou console attachée), `false`
-/// sans console ni redirection (lancement par la liste de raccourcis ou par RunOnce) : seul ce cas
+/// sans console ni redirection (lancement par le menu de l'icône ou par RunOnce) : seul ce cas
 /// affiche ses échecs dans une boîte.
 #[cfg(windows)]
 fn attacher_console() -> bool {
@@ -386,9 +386,9 @@ fn principal() -> Result<ExitCode, String> {
             sortie!("{}", f.display());
             Ok(ExitCode::SUCCESS)
         }
-        // tâche de la liste de raccourcis, ou la même chose tapée dans un terminal
+        // entrée du menu de l'icône près de l'horloge, ou la même chose tapée dans un terminal
         #[cfg(windows)]
-        [c] if *c == session_dock::liste_sauts::ARG_TACHE || *c == "sauver-etat" => {
+        [c] if *c == redemarrage::ARG_SAUVER || *c == "sauver-etat" => {
             let r = std::env::current_exe()
                 .map_err(|e| format!("chemin de l'exe illisible ({:?})", e.kind()))
                 .and_then(|exe| {
@@ -437,7 +437,7 @@ fn cle_runonce(base: Option<&str>) -> CleRunOnce {
 
 /// Issue d'un flux de sauvegarde ou de restauration du bureau : message (compteurs, noms d'exe) sur la
 /// sortie, code 0 ; échec sur la sortie d'erreur, code 1, et dans une boîte quand aucune sortie n'est
-/// visible (lancement par la liste de raccourcis ou par RunOnce, sans console).
+/// visible (lancement par le menu de l'icône ou par RunOnce, sans console).
 #[cfg(windows)]
 fn issue_bureau(r: Result<String, String>, sortie_visible: bool) -> ExitCode {
     match r {
