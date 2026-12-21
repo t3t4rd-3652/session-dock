@@ -1,6 +1,6 @@
 # Session Dock
 
-**Find, reopen and resume your Claude Code conversations in VS Code — on Windows.**
+**Find, reopen and resume your Claude Code conversations in VS Code (or Zed) — on Windows.**
 
 Session Dock is a small desktop app (Rust + egui) that lists every Claude Code conversation found on
 your disk, grouped by project, and brings the right one back in the right VS Code window with one click.
@@ -16,9 +16,11 @@ losing anything**.
 
 - **All your conversations in one place**: projects on the left (pinned first), conversations on the
   right with title, last activity, state and the planned deletion date of the transcript.
-- **Resume in the right window**: *Reprendre* (resume) reopens the project folder if needed, sends the
+- **Resume in the right window**: the VS Code button reopens the project folder if needed, sends the
   `vscode://anthropic.claude-code/open` link to the window of that folder, then checks that the
   conversation really came back (never a silent new conversation).
+- **Or in Zed**: each conversation also has a Zed button, and the project menu has *Ouvrir dans Zed*
+  (see [Zed](#zed) for what Zed allows today).
 - **Never two copies of one session**: a conversation already open somewhere is brought to the front
   instead of being opened again.
 - **Safe closing**: with the companion extension, each VS Code window reports *idle*, *busy* or
@@ -40,6 +42,9 @@ losing anything**.
 
 - Windows 10 or 11 (x64).
 - VS Code with the Claude Code extension; transcripts in `%USERPROFILE%\.claude`.
+- Optional: [Zed](https://zed.dev) with its *Claude Agent* (detected at
+  `%LOCALAPPDATA%\Programs\Zed\bin\zed.exe` or `zed.exe` on the `PATH`; without it, the Zed buttons are
+  disabled).
 - To build: Rust (stable, MSVC toolchain, with the Windows SDK for `rc.exe`) and Node.js 24 (the CI version) for the
   companion extension.
 
@@ -84,19 +89,45 @@ start-with-Windows entry and the extension; your data folder is kept.
 ## Usage
 
 - **Left**: *Toutes les sessions* (all conversations), pinned projects, then recent ones (right-click:
-  open, pin, copy path, hide). At the bottom, the state of open VS Code windows.
-- **Right**: the conversations of the chosen project, with a *Reprendre* (resume) or *Afficher* (show)
-  button, and a detail card (first and last message, planned deletion, VS Code window, *Fermer la
-  fenêtre*).
+  open in VS Code or in Zed, pin, copy path, hide). At the bottom, the state of open VS Code windows.
+- **Right**: the conversations of the chosen project, with two buttons side by side: the VS Code logo
+  (resume, or show when the conversation is already open) and the Zed logo; each shows its own
+  progress, success or failure. Below, a detail card (first and last message, planned deletion, VS Code
+  window, *Fermer la fenêtre*).
 - **Top**: search, filters, sort and settings (colours, light/dark mode, show hidden sessions, start with
   Windows, export, about).
-- **Keyboard**: ↑/↓ select, Enter resume (or double-click), Ctrl+↑/↓ change project, Ctrl+F search,
-  Esc clear, F5 refresh.
+- **Keyboard**: ↑/↓ select, Enter resume in VS Code (or double-click), Ctrl+↑/↓ change project, Ctrl+F
+  search, Esc clear, F5 refresh.
 - **Tray**: closing the window keeps Session Dock next to the clock; click the icon (or launch it again)
   to show it; right-click › *Quitter* to exit.
 
 Sessions created by `claude -p` or an SDK, sub-agents and conversations in temporary folders are hidden
 by default (*Tout afficher* shows them).
+
+### Zed
+
+Zed 1.33 cannot be told, from outside, to open one given agent conversation: its `zed://agent` link
+only takes a `prompt` and starts a new thread, and its command line has no agent or session option.
+So the Zed button opens the **folder** of the conversation in Zed (`zed --existing <folder>`, then
+waits for Zed to confirm), and the conversation itself is reopened from Zed's thread history, with its
+whole history:
+
+1. In Zed, open the thread history (clock icon, *Show Thread History*, at the bottom of the threads
+   sidebar).
+2. The first time, and again for conversations started since: *Import Threads* (download icon), keep
+   *Claude Agent* checked, *Import Threads*. Zed imports the Claude Code conversations of **all**
+   projects; they appear in the history.
+3. Click the conversation (the success message repeats its title): Zed reloads it in the *Claude Agent*
+   panel.
+
+Session Dock passes `--existing` on purpose: without an explicit flag, Zed would write
+`cli_default_open_behavior` into your Zed `settings.json` the first time. Limits:
+
+- The Zed button is disabled while the conversation is open elsewhere (VS Code, a terminal): Zed's
+  *Claude Agent* would otherwise write the same conversation as the other program.
+- Projects in WSL are not supported in Zed (Zed's *Claude Agent* reads the Windows `~/.claude`).
+- Deleting an imported thread from Zed's history is forwarded to *Claude Agent*, which may delete the
+  conversation itself: archive it instead if you want to keep it.
 
 ### Save the desktop and restart
 
@@ -137,8 +168,9 @@ program whose output goes straight into a variable.
 ```text
 session-dock liste [--json] [--tout-afficher]   projects and conversations (no titles or messages)
 session-dock fenetres                           VS Code windows, idle verdict and its causes
-session-dock reprendre <uuid> [--json]          resume a conversation (checked within 30 s)
-session-dock ouvrir <folder>                    open a folder in VS Code
+session-dock reprendre <uuid> [--json] [--zed]  resume a conversation (checked within 30 s);
+                                                --zed: open its folder in Zed instead
+session-dock ouvrir <folder> [--zed]            open a folder in VS Code (in Zed with --zed)
 session-dock fermer <extension host pid>        ask the companion to close ONE idle window
 session-dock exporter                           readable JSON copy of the catalogue
 session-dock sauver-et-redemarrer               save the desktop, confirm, restart (the menu entry)
@@ -150,8 +182,10 @@ session-dock version
 
 GUI options: `--theme clair|sombre|systeme`, `--palette cuivre|cobalt|jardin|graphite`, `--reduit`
 (start hidden in the tray), `--tout-afficher`, `--filtre TEXT`. Every location can be overridden with
-`--racine-claude`, `--donnees`, `--compagnon`, `--logs-vscode`, `--code-exe` or the matching
-`SESSION_DOCK_*` environment variables (see `src/config.rs`).
+`--racine-claude`, `--donnees`, `--compagnon`, `--logs-vscode`, `--code-exe`, `--zed-exe` or the matching
+`SESSION_DOCK_*` environment variables (see `src/config.rs`); `--code-arg` and `--zed-arg` add an argument
+to every VS Code or Zed call (an isolated instance for tests). For screenshots only: `--pointeur X,Y`
+(simulated hover) and `--clic X,Y` (simulated click).
 
 ### Settings stored in the catalogue
 
@@ -215,8 +249,9 @@ cd compagnon; npm ci; npm test; npm run test:integration   # integration: downlo
 
 ## Français
 
-Session Dock retrouve, rouvre et reprend vos conversations Claude Code dans VS Code, sous Windows.
-L'interface est en français. Installation : `scripts\installer.ps1` (simulation par défaut,
+Session Dock retrouve, rouvre et reprend vos conversations Claude Code dans VS Code, sous Windows ; le
+bouton Zed de chaque conversation ouvre son dossier dans Zed, où elle se rouvre depuis l'historique des
+fils (*Show Thread History*, puis *Import Threads* la première fois). L'interface est en français. Installation : `scripts\installer.ps1` (simulation par défaut,
 `-Executer` pour agir). Le compagnon VS Code publie l'état de repos de chaque fenêtre et ne la ferme
 que sur demande vérifiée. Aucune donnée de Claude ni de VS Code n'est modifiée.
 

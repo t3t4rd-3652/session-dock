@@ -736,6 +736,7 @@ mod tests {
             logs_vscode: None,
             donnees: racine.join("d"),
             code: None,
+            zed: None,
         }
     }
 

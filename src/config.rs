@@ -1,8 +1,9 @@
 //! Emplacements utilisés par Session Dock. Tous sont réglables (options de la ligne de commande ou variables
-//! d'environnement), pour les tests et les essais dans une instance VS Code isolée ; les valeurs réelles ne
+//! d'environnement), pour les tests et les essais dans une instance VS Code ou Zed isolée ; les valeurs réelles ne
 //! servent que si rien n'est donné.
 
 use crate::vscode::CommandeCode;
+use crate::zed::CommandeZed;
 use std::path::PathBuf;
 
 /// Dossier de l'application sous `%LOCALAPPDATA%` (données et dossier d'échange du compagnon).
@@ -19,6 +20,8 @@ pub struct Sources {
     /// Catalogue et journal des actions.
     pub donnees: PathBuf,
     pub code: Option<CommandeCode>,
+    /// CLI de Zed (`bin\zed.exe`), `None` si Zed n'est pas installé.
+    pub zed: Option<CommandeZed>,
 }
 
 fn env_chemin(v: &str) -> Option<PathBuf> {
@@ -42,6 +45,8 @@ pub struct Reglage {
     pub donnees: Option<PathBuf>,
     pub code_exe: Option<PathBuf>,
     pub code_args: Vec<String>,
+    pub zed_exe: Option<PathBuf>,
+    pub zed_args: Vec<String>,
 }
 
 impl Reglage {
@@ -68,17 +73,7 @@ impl Reglage {
                     .join(DOSSIER_APPLI)
                     .join("donnees")
             });
-        let mut args = self.code_args;
-        if args.is_empty()
-            && let Ok(v) = std::env::var("SESSION_DOCK_CODE_ARGS")
-        {
-            // séparateur « | » : les chemins peuvent contenir des espaces
-            args = v
-                .split('|')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-        }
+        let args = args_ou_env(self.code_args, "SESSION_DOCK_CODE_ARGS");
         let code = CommandeCode::trouver(
             self.code_exe
                 .or_else(|| env_chemin("SESSION_DOCK_CODE_EXE")),
@@ -88,14 +83,35 @@ impl Reglage {
             .logs_vscode
             .or_else(|| env_chemin("SESSION_DOCK_LOGS_VSCODE"))
             .or_else(|| code.as_ref().and_then(CommandeCode::dossier_logs));
+        let zed = CommandeZed::trouver(
+            self.zed_exe.or_else(|| env_chemin("SESSION_DOCK_ZED_EXE")),
+            args_ou_env(self.zed_args, "SESSION_DOCK_ZED_ARGS"),
+        );
         Sources {
             racine_claude,
             dossier_compagnon,
             logs_vscode,
             donnees,
             code,
+            zed,
         }
     }
+}
+
+/// Arguments donnés, sinon ceux de la variable `var` (séparateur « | » : les chemins peuvent contenir
+/// des espaces).
+fn args_ou_env(args: Vec<String>, var: &str) -> Vec<String> {
+    if !args.is_empty() {
+        return args;
+    }
+    std::env::var(var)
+        .map(|v| {
+            v.split('|')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -118,5 +134,28 @@ mod tests {
         assert_eq!(s.donnees, PathBuf::from("C:\\T\\donnees"));
         // journaux déduits de --user-data-dir (instance isolée)
         assert_eq!(s.logs_vscode, Some(PathBuf::from("C:\\T\\ud").join("logs")));
+    }
+
+    #[test]
+    fn zed_impose_absent_ou_present() {
+        let t = tempfile::tempdir().unwrap();
+        // CLI imposée absente : Zed non installé, même s'il l'est sur le poste
+        let s = Reglage {
+            zed_exe: Some(t.path().join("absent").join("zed.exe")),
+            ..Default::default()
+        }
+        .resoudre();
+        assert_eq!(s.zed, None);
+        let cli = t.path().join("zed.exe");
+        std::fs::write(&cli, b"").unwrap();
+        let s = Reglage {
+            zed_exe: Some(cli.clone()),
+            zed_args: vec!["--user-data-dir".into(), "C:\\T\\zed".into()],
+            ..Default::default()
+        }
+        .resoudre();
+        let z = s.zed.expect("CLI imposée présente");
+        assert_eq!(z.exe, cli);
+        assert_eq!(z.args, vec!["--user-data-dir", "C:\\T\\zed"]);
     }
 }

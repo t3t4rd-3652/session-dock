@@ -35,10 +35,14 @@ pub enum Icone {
     Etoile,
     Liste,
     Oeil,
+    /// Logo de VS Code, simplifié : formes pleines qui se recouvrent (couleur opaque attendue).
+    VsCode,
+    /// Logo de Zed, simplifié : un « Z » dont les branches forment le cadre.
+    Zed,
 }
 
 impl Icone {
-    pub const TOUTES: [Icone; 26] = [
+    pub const TOUTES: [Icone; 28] = [
         Icone::Recherche,
         Icone::Actualiser,
         Icone::Reglages,
@@ -65,6 +69,8 @@ impl Icone {
         Icone::Etoile,
         Icone::Liste,
         Icone::Oeil,
+        Icone::VsCode,
+        Icone::Zed,
     ];
 }
 
@@ -339,6 +345,60 @@ pub fn formes(icone: Icone, rect: Rect, couleur: Color32) -> Vec<Shape> {
             t.arc(12.0, 19.0, 11.0, 0.62, 0.88);
             t.arc(12.0, 5.0, 11.0, 0.12, 0.38);
             t.cercle(12.0, 12.0, 3.0);
+        }
+        Icone::VsCode => {
+            // Silhouette du logo (ruban replié) : un panneau à droite et deux bandes qui se croisent à
+            // gauche, en laissant l'encoche « < » contre le panneau. Tracée sur une grille 0..24 ramenée
+            // dans 3..21 ; trois polygones convexes qui se recouvrent.
+            let g = |pts: &[(f32, f32)]| -> Vec<(f32, f32)> {
+                pts.iter()
+                    .map(|&(x, y)| (3.0 + 0.75 * x, 3.0 + 0.75 * y))
+                    .collect()
+            };
+            // panneau
+            t.pleine(&g(&[
+                (17.7, 0.34),
+                (23.15, 2.59),
+                (24.0, 3.94),
+                (24.0, 20.06),
+                (23.15, 21.41),
+                (17.7, 23.66),
+            ]));
+            // bande du bas du panneau vers le haut à gauche
+            t.pleine(&g(&[
+                (18.0, 17.45),
+                (2.93, 6.0),
+                (1.65, 6.06),
+                (0.33, 7.26),
+                (0.33, 8.74),
+                (3.9, 12.0),
+                (16.5, 23.5),
+                (18.0, 23.8),
+            ]));
+            // bande du haut du panneau vers le bas à gauche (symétrique)
+            t.pleine(&g(&[
+                (18.0, 6.55),
+                (2.93, 18.0),
+                (1.65, 17.94),
+                (0.33, 16.74),
+                (0.33, 15.26),
+                (3.9, 12.0),
+                (16.5, 0.5),
+                (18.0, 0.2),
+            ]));
+        }
+        Icone::Zed => {
+            // « Z » prolongé : côté gauche, haut, diagonale, bas, côté droit ; puis le cadre intérieur.
+            t.ligne(&[
+                (3.5, 16.0),
+                (3.5, 3.5),
+                (20.5, 3.5),
+                (3.5, 20.5),
+                (20.5, 20.5),
+                (20.5, 8.0),
+            ]);
+            t.ligne(&[(8.0, 13.0), (8.0, 8.0), (14.0, 8.0)]);
+            t.ligne(&[(16.0, 11.0), (16.0, 16.0), (10.0, 16.0)]);
         }
     }
     formes

@@ -44,6 +44,13 @@ fn commande(t: &Path, args: &[&str]) -> Command {
         &t.join("absent").join("Code.exe").to_string_lossy(),
     ])
     .args(args);
+    // jamais le vrai Zed : CLI imposée absente, sauf si le test en donne une autre (la dernière gagne)
+    if !args.contains(&"--zed-exe") {
+        c.args([
+            "--zed-exe",
+            &t.join("absent").join("zed.exe").to_string_lossy(),
+        ]);
+    }
     c
 }
 
@@ -134,6 +141,61 @@ fn refus_et_codes_de_sortie() {
     // le journal des actions ne contient ni titre ni message
     let j = fs::read_to_string(t.path().join("donnees").join("journal-actions.jsonl"))
         .unwrap_or_default();
+    assert!(!j.contains("TITRE-FACTICE") && !j.contains("MESSAGE-SECRET-FACTICE"));
+}
+
+/// « Reprendre dans Zed » et « Ouvrir dans Zed » : refus motivés avant tout lancement, code de sortie.
+/// Jamais le vrai Zed : CLI absente, ou un faux `zed.exe` (fichier texte, qui ne peut pas démarrer).
+#[test]
+fn zed_refus_et_codes_de_sortie() {
+    let t = tempfile::tempdir().unwrap();
+    let projet = t.path().join("P");
+    jeu(&t.path().join("claude"), &projet);
+    // Zed absent : refus, code 1
+    let o = session_dock(t.path(), &["reprendre", S1, "--zed"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("Zed introuvable"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let o = session_dock(t.path(), &["ouvrir", &projet.to_string_lossy(), "--zed"]);
+    assert_eq!(o.status.code(), Some(1));
+    // faux zed.exe présent : les contrôles passent avant le lancement
+    let faux = t.path().join("faux").join("zed.exe");
+    fs::create_dir_all(faux.parent().unwrap()).unwrap();
+    fs::write(&faux, b"pas un exe").unwrap();
+    let faux = faux.to_string_lossy().into_owned();
+    let avec_faux = |args: &[&str]| {
+        let mut a = args.to_vec();
+        a.extend(["--zed-exe", faux.as_str()]);
+        session_dock(t.path(), &a)
+    };
+    let o = avec_faux(&[
+        "reprendre",
+        S1,
+        "--zed",
+        "--dossier",
+        "\\\\wsl.localhost\\Debian\\home\\u\\p",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("WSL"));
+    let absent = t.path().join("absent").to_string_lossy().into_owned();
+    let o = avec_faux(&["reprendre", S1, "--zed", "--dossier", &absent]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("dossier introuvable"));
+    // tous les contrôles passent : le lancement est tenté et son échec est signalé (code 1)
+    let o = avec_faux(&["reprendre", S1, "--zed", "--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        s.contains("zed-echec") && s.contains("Zed ne se lance pas"),
+        "{s}"
+    );
+    // le journal des actions ne contient ni titre ni message
+    let j = fs::read_to_string(t.path().join("donnees").join("journal-actions.jsonl"))
+        .unwrap_or_default();
+    assert!(j.contains("reprendre-zed"));
     assert!(!j.contains("TITRE-FACTICE") && !j.contains("MESSAGE-SECRET-FACTICE"));
 }
 

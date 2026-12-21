@@ -10,6 +10,7 @@ use crate::lien::{LienSession, est_uuid};
 use crate::processus::Instantane;
 use crate::reprise::{self, DelaisReprise, Environnement, PresenceAction, Rapport};
 use crate::vscode::{CacheJournaux, CommandeCode};
+use crate::zed::{self, CommandeZed, EnvironnementZed, ErreurZed, IssueZed, RapportZed};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::io;
@@ -273,6 +274,76 @@ pub fn ouvrir(sources: &Sources, dossier: &str) -> Result<String, String> {
     code.ouvrir_dossier(&n)
         .map(|_| format!("dossier ouvert dans VS Code : {n}"))
         .map_err(|e| format!("VS Code ne se lance pas ({e})"))
+}
+
+/// Environnement réel de « Reprendre dans Zed ».
+struct EnvZedReel {
+    sources: Sources,
+    zed: CommandeZed,
+    cache: CacheJournaux,
+}
+
+impl EnvironnementZed for EnvZedReel {
+    fn session_ouverte(&mut self, session_id: &str) -> Option<u32> {
+        decouverte::observer(&self.sources, &mut self.cache)
+            .session(session_id)
+            .map(|s| s.pid)
+    }
+    fn presence(&mut self, dossier: &str) -> PresenceAction {
+        let delai = if chemins::hote(dossier) == Hote::Windows {
+            10
+        } else {
+            25
+        };
+        presence_action(dossier, Duration::from_secs(delai))
+    }
+    fn transcription_presente(&mut self, session_id: &str) -> bool {
+        transcription_existe(&self.sources.racine_claude, session_id)
+    }
+    fn ouvrir_dans_zed(&mut self, dossier: &str) -> Result<(), ErreurZed> {
+        self.zed.ouvrir_dossier(dossier, zed::DELAI_REPONSE)
+    }
+}
+
+/// « Reprendre dans Zed » : seul point d'entrée de l'action Zed sur une session (voir [`zed::reprendre`]).
+pub fn reprendre_zed(sources: &Sources, session_id: &str, dossier: &str) -> RapportZed {
+    match &sources.zed {
+        Some(z) => zed::reprendre(
+            &mut EnvZedReel {
+                sources: sources.clone(),
+                zed: z.clone(),
+                cache: CacheJournaux::default(),
+            },
+            session_id,
+            dossier,
+        ),
+        None => RapportZed {
+            session_id: session_id.into(),
+            dossier: chemins::normaliser(dossier),
+            issue: IssueZed::Refus("Zed introuvable (bin\\zed.exe)".into()),
+        },
+    }
+}
+
+/// « Ouvrir dans Zed » : `zed --existing <dossier>` après contrôle de présence.
+pub fn ouvrir_zed(sources: &Sources, dossier: &str) -> Result<String, String> {
+    let z = sources
+        .zed
+        .as_ref()
+        .ok_or("Zed introuvable (bin\\zed.exe)")?;
+    let n = chemins::normaliser(dossier);
+    if matches!(chemins::hote(&n), Hote::Wsl { .. }) {
+        return Err("projet WSL : non pris en charge dans Zed".into());
+    }
+    match presence_action(&n, Duration::from_secs(10)) {
+        PresenceAction::Present => {}
+        PresenceAction::Introuvable => return Err("dossier introuvable".into()),
+        PresenceAction::HoteWslIndisponible => return Err("hôte WSL indisponible".into()),
+        PresenceAction::DelaiDepasse => return Err("dossier injoignable (délai dépassé)".into()),
+    }
+    z.ouvrir_dossier(&n, zed::DELAI_REPONSE)
+        .map(|_| format!("dossier ouvert dans Zed : {n}"))
+        .map_err(|e| e.to_string())
 }
 
 /// « Fermer » une fenêtre : relecture, décision, catalogue écrit, demande au compagnon, vérification.

@@ -131,7 +131,7 @@ impl CommandeCode {
 
 /// Retire le drapeau d'héritage des descripteurs standard de Session Dock (lecture seule de leur état sinon).
 #[cfg(windows)]
-fn proteger_entrees_sorties() {
+pub(crate) fn proteger_entrees_sorties() {
     use windows_sys::Win32::Foundation::{
         HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
     };

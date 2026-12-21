@@ -158,6 +158,81 @@ pub fn bouton_large(
     }
 }
 
+/// Bouton à icône seule (logo d'un éditeur), de largeur fixe. Couleurs **opaques**, même désactivé :
+/// les logos superposent des formes pleines, qu'une couleur translucide assombrirait aux recouvrements.
+/// Désactivé, il reste survolable (`Sense::hover`) pour montrer son info-bulle.
+pub fn bouton_logo(
+    ui: &mut egui::Ui,
+    genre: Genre,
+    icone: Icone,
+    actif: bool,
+    largeur: f32,
+) -> Response {
+    let p = Palette::de(ui);
+    let (rect, rep) = ui.allocate_exact_size(
+        Vec2::new(largeur, 30.0),
+        if actif {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if !ui.is_rect_visible(rect) {
+        return rep;
+    }
+    let survol = transition(ui, rep.id.with("survol"), actif && rep.hovered());
+    let appui = actif && rep.is_pointer_button_down_on();
+    let (fond, bord, trait_) = match genre {
+        Genre::Principal => (
+            melange(
+                p.accent,
+                if p.sombre {
+                    Color32::WHITE
+                } else {
+                    Color32::BLACK
+                },
+                0.10 * survol + if appui { 0.08 } else { 0.0 },
+            ),
+            Color32::TRANSPARENT,
+            p.sur_accent,
+        ),
+        Genre::Secondaire => (
+            melange(p.surface, p.surface_survol, survol),
+            p.bord,
+            melange(p.texte_doux, p.texte, survol),
+        ),
+        Genre::Discret => (
+            melange(Color32::TRANSPARENT, p.surface_survol, survol),
+            Color32::TRANSPARENT,
+            p.texte,
+        ),
+        Genre::Succes => (p.succes_doux, Color32::TRANSPARENT, p.succes),
+        Genre::Danger => (p.danger_doux, Color32::TRANSPARENT, p.danger),
+    };
+    // désactivé : cadre neutre et logo estompé par mélange opaque avec le fond
+    let (fond, bord, trait_) = if actif {
+        (fond, bord, trait_)
+    } else {
+        (p.surface, p.bord, melange(p.surface, p.texte_doux, 0.45))
+    };
+    let painter = ui.painter();
+    if genre == Genre::Principal && actif {
+        painter.rect_filled(rect.translate(Vec2::new(0.0, 1.5)), 7.0, p.ombre);
+    }
+    painter.rect(rect, 7.0, fond, Stroke::new(1.0, bord), StrokeKind::Inside);
+    icones::dessiner(
+        painter,
+        icone,
+        Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+        trait_,
+    );
+    if actif {
+        rep.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        rep
+    }
+}
+
 /// Bouton carré à icône seule, avec info-bulle.
 pub fn bouton_icone(ui: &mut egui::Ui, icone: Icone, info: &str, actif: bool) -> Response {
     let p = Palette::de(ui);

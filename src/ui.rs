@@ -36,8 +36,11 @@ const TITRE: &str = "Session Dock";
 const PERIODE: Duration = Duration::from_secs(3);
 /// Hauteur d'une ligne de session (constante : défilement par lignes visibles seulement).
 const LIGNE: f32 = 40.0;
-/// Largeur de la colonne « Reprendre » (le bouton ne bouge pas d'une ligne à l'autre).
+/// Largeur de la colonne « Reprendre » (les boutons ne bougent pas d'une ligne à l'autre).
 const COLONNE_ACTION: f32 = 116.0;
+/// Deux boutons à logo (VS Code, Zed) dans la colonne « Reprendre ».
+const ECART_BOUTONS: f32 = 6.0;
+const LARGEUR_BOUTON: f32 = (COLONNE_ACTION - ECART_BOUTONS) / 2.0;
 /// Colonnes « Activité » et « État » du tableau des sessions.
 const COL_ACTIVITE: f32 = 116.0;
 const COL_ETAT: f32 = 178.0;
@@ -64,11 +67,28 @@ impl Colonnes {
     }
 }
 
+/// Éditeur où reprendre une session (un bouton à logo par éditeur dans chaque ligne).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Editeur {
+    VsCode,
+    Zed,
+}
+
 #[derive(Debug, Clone)]
 pub enum Commande {
     Actualiser,
     Ouvrir(String),
-    Reprendre { session_id: String, dossier: String },
+    OuvrirZed(String),
+    Reprendre {
+        session_id: String,
+        dossier: String,
+    },
+    /// Dossier de la session ouvert dans Zed ; `titre` sert à la marche à suivre affichée.
+    ReprendreZed {
+        session_id: String,
+        dossier: String,
+        titre: Option<String>,
+    },
     Fermer(u32),
     FermerAuRepos,
     Exporter,
@@ -110,14 +130,15 @@ pub struct Partage {
     /// Dernière action (barre d'état).
     pub message: String,
     pub progression: Option<(usize, usize)>,
-    /// Actions en cours (sessions, hôtes) : boutons désactivés.
-    pub sessions_en_cours: HashSet<String>,
+    /// Actions en cours (sessions, avec l'éditeur visé ; hôtes) : boutons désactivés.
+    pub sessions_en_cours: HashMap<String, Editeur>,
     pub hotes_en_cours: HashSet<u32>,
     /// Notifications en cours d'affichage.
     pub toasts: Vec<Toast>,
     n_toasts: u64,
-    /// Dernière issue de « Reprendre » par session (réussie ?, quand) : coche ou croix passagère.
-    pub issues: HashMap<String, (bool, Instant)>,
+    /// Dernière issue de « Reprendre » par session (éditeur, réussie ?, quand) : coche ou croix
+    /// passagère sur le bouton de cet éditeur.
+    pub issues: HashMap<String, (Editeur, bool, Instant)>,
 }
 
 impl Partage {
@@ -160,6 +181,10 @@ pub struct OptionsUi {
     pub reglages_ouverts: bool,
     /// Démarrage avec Windows lu et écrit sous `HKCU\<base>\Run` au lieu de la vraie clé (tests, captures).
     pub cle_demarrage: Option<String>,
+    /// Captures seulement : pointeur simulé à cette position (points), pour montrer un survol.
+    pub pointeur: Option<(f32, f32)>,
+    /// Captures seulement : clic simulé à cette position (ouvre un menu), le pointeur y reste.
+    pub clic: Option<(f32, f32)>,
 }
 
 fn verrou<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -241,7 +266,8 @@ fn travailleur(
                 }
                 {
                     let mut p = verrou(&partage);
-                    p.sessions_en_cours.insert(session_id.clone());
+                    p.sessions_en_cours
+                        .insert(session_id.clone(), Editeur::VsCode);
                     p.message = format!("Reprise de {} en cours…", court_id(&session_id));
                 }
                 ctx.request_repaint();
@@ -260,7 +286,8 @@ fn travailleur(
                     let ok = matches!(r.issue, Issue::Verifiee | Issue::DejaOuverte);
                     let mut p = verrou(&p2);
                     p.sessions_en_cours.remove(&session_id);
-                    p.issues.insert(session_id.clone(), (ok, Instant::now()));
+                    p.issues
+                        .insert(session_id.clone(), (Editeur::VsCode, ok, Instant::now()));
                     let titre = match (&r.issue, ok) {
                         (Issue::DejaOuverte, _) => "Session déjà ouverte",
                         (_, true) => "Session reprise dans VS Code",
@@ -271,6 +298,84 @@ fn travailleur(
                         titre,
                         &premiere_majuscule(&r.message()),
                     );
+                    drop(p);
+                    c2.request_repaint();
+                    let _ = tx2.send(Commande::Actualiser);
+                });
+            }
+            Commande::OuvrirZed(dossier) => {
+                let sources = verrou(&moteur).sources.clone();
+                let (m2, p2, c2) = (moteur.clone(), partage.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let r = moteur::ouvrir_zed(&sources, &dossier);
+                    let mut e =
+                        Entree::nouvelle("ouvrir-zed", if r.is_ok() { "ouvert" } else { "refus" });
+                    e.dossier = Some(crate::chemins::normaliser(&dossier));
+                    if let Err(m) = &r {
+                        e.details = vec![m.clone()];
+                    }
+                    verrou(&m2).ecrire_journal(&e);
+                    match r {
+                        Ok(m) => verrou(&p2).annoncer(Ton::Succes, "Dossier ouvert dans Zed", &m),
+                        Err(m) => verrou(&p2).annoncer(
+                            Ton::Erreur,
+                            "Ouverture dans Zed refusée",
+                            &premiere_majuscule(&m),
+                        ),
+                    }
+                    c2.request_repaint();
+                });
+            }
+            Commande::ReprendreZed {
+                session_id,
+                dossier,
+                titre,
+            } => {
+                if !verrou(&moteur).sessions_en_cours.insert(session_id.clone()) {
+                    annoncer(
+                        Ton::Info,
+                        "Déjà en cours",
+                        "une action est déjà en cours sur cette session",
+                    );
+                    continue;
+                }
+                {
+                    let mut p = verrou(&partage);
+                    p.sessions_en_cours.insert(session_id.clone(), Editeur::Zed);
+                    p.message = format!("Ouverture de {} dans Zed…", court_id(&session_id));
+                }
+                ctx.request_repaint();
+                let sources = verrou(&moteur).sources.clone();
+                let (m2, tx2, p2, c2) = (moteur.clone(), tx.clone(), partage.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let r = moteur::reprendre_zed(&sources, &session_id, &dossier);
+                    {
+                        let mut m = verrou(&m2);
+                        m.sessions_en_cours.remove(&session_id);
+                        let mut e = Entree::nouvelle("reprendre-zed", r.issue.code());
+                        e.session_id = Some(r.session_id.clone());
+                        e.dossier = Some(r.dossier.clone());
+                        e.details = vec![r.message()];
+                        m.ecrire_journal(&e);
+                    }
+                    let ok = r.issue == crate::zed::IssueZed::DossierOuvert;
+                    let mut p = verrou(&p2);
+                    p.sessions_en_cours.remove(&session_id);
+                    p.issues
+                        .insert(session_id.clone(), (Editeur::Zed, ok, Instant::now()));
+                    if ok {
+                        p.annoncer(
+                            Ton::Succes,
+                            "Projet ouvert dans Zed",
+                            &crate::zed::marche_a_suivre(titre.as_deref()),
+                        );
+                    } else {
+                        p.annoncer(
+                            Ton::Erreur,
+                            "Reprise dans Zed impossible",
+                            &premiere_majuscule(&r.message()),
+                        );
+                    }
                     drop(p);
                     c2.request_repaint();
                     let _ = tx2.send(Commande::Actualiser);
@@ -453,6 +558,8 @@ pub struct Appli {
     /// Démarrage réduit en cours : la fenêtre voilée sera masquée après la première image.
     depart_cache: bool,
     donnees: PathBuf,
+    /// CLI de Zed trouvée au lancement : bouton et entrée de menu « Zed » actifs.
+    zed: bool,
 }
 
 fn theme_pref(t: &str) -> egui::ThemePreference {
@@ -461,6 +568,30 @@ fn theme_pref(t: &str) -> egui::ThemePreference {
         "sombre" => egui::ThemePreference::Dark,
         _ => egui::ThemePreference::System,
     }
+}
+
+/// Dossier où reprendre une session : son `cwd`, sinon le dossier du projet.
+fn dossier_session(pv: &ProjetVue, s: &SessionVue) -> String {
+    s.s.cwd.clone().unwrap_or_else(|| pv.p.dossier.clone())
+}
+
+/// Bouton « en cours » de la colonne « Reprendre » : roue sur fond d'accent, à la place du bouton cliqué.
+fn bouton_en_cours(ui: &mut egui::Ui) {
+    let p = Palette::de(ui);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(LARGEUR_BOUTON, 30.0), Sense::hover());
+    ui.painter().rect(
+        r,
+        7.0,
+        p.accent_doux,
+        Stroke::new(1.0, p.accent.gamma_multiply(0.4)),
+        StrokeKind::Inside,
+    );
+    let mut k = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(r)
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    icones::roue(&mut k, 16.0, p.accent).on_hover_text("En cours…");
 }
 
 /// « il y a 5 min », « il y a 3 j »…
@@ -562,6 +693,7 @@ impl Appli {
             )
         });
         let donnees = moteur.sources.donnees.clone();
+        let zed = moteur.sources.zed.is_some();
         #[cfg(windows)]
         let hwnd = if options.capture.is_none() {
             crate::zone_notification::hwnd(cc)
@@ -624,6 +756,7 @@ impl Appli {
             reduit_choisi,
             depart_cache,
             donnees,
+            zed,
         })
     }
 
@@ -678,6 +811,33 @@ impl Appli {
             session_id: s.s.session_id.clone(),
             dossier: s.s.cwd.clone().unwrap_or_else(|| p.p.dossier.clone()),
         });
+    }
+
+    fn reprendre_zed(&mut self, p: &ProjetVue, s: &SessionVue) {
+        self.choisir(Some(s.s.session_id.clone()));
+        self.envoyer(Commande::ReprendreZed {
+            session_id: s.s.session_id.clone(),
+            dossier: s.s.cwd.clone().unwrap_or_else(|| p.p.dossier.clone()),
+            titre: s.s.titre.clone(),
+        });
+    }
+
+    /// Raison pour laquelle Zed ne peut pas ouvrir ce dossier, `None` s'il le peut.
+    fn zed_impossible(&self, dossier: &str) -> Option<&'static str> {
+        if !self.zed {
+            Some(
+                "Zed introuvable : ni %LOCALAPPDATA%\\Programs\\Zed\\bin\\zed.exe ni zed.exe dans le PATH",
+            )
+        } else if matches!(
+            crate::chemins::hote(&crate::chemins::normaliser(dossier)),
+            crate::chemins::Hote::Wsl { .. }
+        ) {
+            Some(
+                "Projet WSL : non pris en charge dans Zed (Claude Agent y lit les sessions de Windows)",
+            )
+        } else {
+            None
+        }
     }
 
     fn actualiser(&mut self, vue: Option<&Vue>) {
@@ -1165,9 +1325,30 @@ impl Appli {
 
     fn menu_projet(&mut self, ui: &mut egui::Ui, pv: &ProjetVue) {
         ui.set_min_width(220.0);
-        if ligne_menu(ui, Icone::Ouvrir, "Ouvrir dans VS Code", false).clicked() {
+        if ligne_menu(ui, Icone::VsCode, "Ouvrir dans VS Code", false).clicked() {
             self.envoyer(Commande::Ouvrir(pv.p.dossier.clone()));
             ui.close();
+        }
+        let refus_zed = self.zed_impossible(&pv.p.dossier);
+        let r = ligne_menu_active(
+            ui,
+            Icone::Zed,
+            "Ouvrir dans Zed",
+            false,
+            refus_zed.is_none(),
+        );
+        match refus_zed {
+            Some(raison) => {
+                r.on_hover_text(raison);
+            }
+            None => {
+                if r.on_hover_text("Ouvre le dossier dans Zed (ou met sa fenêtre au premier plan)")
+                    .clicked()
+                {
+                    self.envoyer(Commande::OuvrirZed(pv.p.dossier.clone()));
+                    ui.close();
+                }
+            }
         }
         let ep = if pv.p.epingle {
             "Désépingler"
@@ -1271,7 +1452,7 @@ impl Appli {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let m = c::bouton_icone(ui, Icone::Menu, "Plus d'actions", true);
                         egui::Popup::menu(&m).show(|ui| self.menu_projet(ui, pv));
-                        if c::bouton(ui, Genre::Principal, Some(Icone::Ouvrir), "Ouvrir dans VS Code", pv.presence != Presence::Introuvable)
+                        if c::bouton(ui, Genre::Principal, Some(Icone::VsCode), "Ouvrir dans VS Code", pv.presence != Presence::Introuvable)
                             .on_hover_text("Ouvre le dossier dans VS Code (ou met sa fenêtre au premier plan)")
                             .clicked()
                         {
@@ -1297,7 +1478,7 @@ impl Appli {
         let maintenant = vue.maj;
         let defiler = std::mem::take(&mut self.defiler);
         let sel = self.selection.clone();
-        let mut action: Option<(usize, bool)> = None; // (ligne, reprendre ?)
+        let mut action: Option<(usize, Editeur)> = None; // (ligne, éditeur où reprendre)
         let mut choix: Option<usize> = None;
         // en-tête du tableau
         let (h, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
@@ -1352,7 +1533,7 @@ impl Appli {
                         choix = Some(i);
                     }
                     if rep.double_clicked() {
-                        action = Some((i, true));
+                        action = Some((i, Editeur::VsCode));
                     }
                     let survol = c::transition(ui, id.with("survol"), rep.hovered() && !choisie);
                     if survol > 0.0 {
@@ -1362,7 +1543,7 @@ impl Appli {
                             p.surface_survol.gamma_multiply(survol),
                         );
                     }
-                    if self.ligne_session(
+                    if let Some(e) = self.ligne_session(
                         ui,
                         rect,
                         pv,
@@ -1373,12 +1554,12 @@ impl Appli {
                         maintenant,
                         partage,
                     ) {
-                        action = Some((i, true));
+                        action = Some((i, e));
                     }
                     rep.context_menu(|ui| {
                         ui.set_min_width(220.0);
                         if ligne_menu(ui, Icone::Reprendre, "Reprendre", false).clicked() {
-                            action = Some((i, true));
+                            action = Some((i, Editeur::VsCode));
                             ui.close();
                         }
                         if ligne_menu(ui, Icone::Ouvrir, "Ouvrir le dossier dans VS Code", false)
@@ -1414,15 +1595,27 @@ impl Appli {
         if let Some(i) = choix {
             self.choisir(Some(lignes[i].1.s.session_id.clone()));
         }
-        if let Some((i, true)) = action {
+        if let Some((i, editeur)) = action {
             let (pv, s) = lignes[i];
-            if s.s.transcription.presente || s.s.etat == EtatSession::Ouverte {
-                self.reprendre(pv, s);
+            match editeur {
+                Editeur::VsCode
+                    if s.s.transcription.presente || s.s.etat == EtatSession::Ouverte =>
+                {
+                    self.reprendre(pv, s)
+                }
+                Editeur::Zed
+                    if s.s.transcription.presente
+                        && s.s.etat != EtatSession::Ouverte
+                        && self.zed_impossible(&dossier_session(pv, s)).is_none() =>
+                {
+                    self.reprendre_zed(pv, s)
+                }
+                _ => {}
             }
         }
     }
 
-    /// Une ligne de session ; rend `true` si « Reprendre » a été cliqué.
+    /// Une ligne de session ; rend l'éditeur dont le bouton « Reprendre » a été cliqué.
     #[allow(clippy::too_many_arguments)]
     fn ligne_session(
         &mut self,
@@ -1435,10 +1628,10 @@ impl Appli {
         tous: bool,
         maintenant: DateTime<Utc>,
         partage: &Partage,
-    ) -> bool {
+    ) -> Option<Editeur> {
         let p = Palette::de(ui);
         if !ui.is_rect_visible(rect) {
-            return false;
+            return None;
         }
         let col = Colonnes::de(rect);
         let painter = ui.painter().clone();
@@ -1602,92 +1795,106 @@ impl Appli {
                 ))
                 .layout(Layout::right_to_left(Align::Center)),
         );
-        self.bouton_reprendre(&mut action, s, choisie || survolee, partage)
+        let refus_zed = self.zed_impossible(&dossier_session(pv, s));
+        self.boutons_reprendre(&mut action, s, choisie || survolee, partage, refus_zed)
     }
 
-    /// Bouton « Reprendre » : repos, en cours (roue), succès (coche), échec (croix), indisponible.
-    fn bouton_reprendre(
+    /// Boutons « Reprendre » côte à côte, logo de VS Code puis logo de Zed, chacun avec ses états :
+    /// repos, en cours (roue), succès (coche), échec (croix), indisponible (estompé, info-bulle).
+    /// Rend l'éditeur cliqué.
+    fn boutons_reprendre(
         &self,
         ui: &mut egui::Ui,
         s: &SessionVue,
         mis_en_avant: bool,
         partage: &Partage,
-    ) -> bool {
-        let p = Palette::de(ui);
+        refus_zed: Option<&str>,
+    ) -> Option<Editeur> {
         let id = &s.s.session_id;
-        if partage.sessions_en_cours.contains(id) {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(COLONNE_ACTION, 30.0), Sense::hover());
-            ui.painter().rect(
-                r,
-                7.0,
-                p.accent_doux,
-                Stroke::new(1.0, p.accent.gamma_multiply(0.4)),
-                StrokeKind::Inside,
-            );
-            let mut k = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(r)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            k.add_space(16.0);
-            icones::roue(&mut k, 16.0, p.accent);
-            k.label(
-                RichText::new("Reprise…")
-                    .font(police_forte(13.0))
-                    .color(p.accent),
-            );
-            return false;
-        }
-        if let Some((ok, quand)) = partage.issues.get(id) {
-            let duree = if *ok { 2.5 } else { 5.0 };
-            if quand.elapsed().as_secs_f32() < duree {
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-                let (g, i, t) = if *ok {
-                    (Genre::Succes, Icone::Coche, "Reprise")
-                } else {
-                    (Genre::Danger, Icone::Croix, "Échec")
-                };
-                c::bouton_large(ui, g, Some(i), t, true, Some(COLONNE_ACTION));
-                return false;
-            }
+        let en_cours = partage.sessions_en_cours.get(id).copied();
+        let issue = partage
+            .issues
+            .get(id)
+            .filter(|(_, ok, quand)| quand.elapsed().as_secs_f32() < if *ok { 2.5 } else { 5.0 });
+        if issue.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         let ouverte = s.s.etat == EtatSession::Ouverte;
-        let possible = s.s.transcription.presente || ouverte;
-        if !possible {
-            c::bouton_large(
-                ui,
-                Genre::Secondaire,
-                None,
-                "Indisponible",
-                false,
-                Some(COLONNE_ACTION),
-            )
-            .on_disabled_hover_text(
-                "Transcription effacée : la conversation ne peut plus être reprise",
-            );
-            return false;
-        }
-        let (texte, icone, info) = if ouverte {
-            (
-                "Afficher",
-                Icone::Ouvrir,
-                "Met sa fenêtre au premier plan (la session est déjà ouverte)",
-            )
-        } else {
-            (
-                "Reprendre",
-                Icone::Reprendre,
-                "Rouvre la conversation dans la fenêtre de son dossier, puis vérifie",
-            )
-        };
+        let presente = s.s.transcription.presente;
         let genre = if mis_en_avant {
             Genre::Principal
         } else {
             Genre::Secondaire
         };
-        c::bouton_large(ui, genre, Some(icone), texte, true, Some(COLONNE_ACTION))
-            .on_hover_text(info)
-            .clicked()
+        ui.spacing_mut().item_spacing.x = ECART_BOUTONS;
+        let mut clic = None;
+        // mise en page de droite à gauche : Zed d'abord, VS Code à sa gauche
+        for editeur in [Editeur::Zed, Editeur::VsCode] {
+            if en_cours == Some(editeur) {
+                bouton_en_cours(ui);
+                continue;
+            }
+            if let Some((e, ok, _)) = issue
+                && *e == editeur
+            {
+                let (g, i, info) = match (editeur, *ok) {
+                    (Editeur::VsCode, true) => {
+                        (Genre::Succes, Icone::Coche, "Reprise dans VS Code")
+                    }
+                    (Editeur::Zed, true) => (Genre::Succes, Icone::Coche, "Projet ouvert dans Zed"),
+                    (_, false) => (
+                        Genre::Danger,
+                        Icone::Croix,
+                        "Échec (détail dans la notification)",
+                    ),
+                };
+                c::bouton_logo(ui, g, i, true, LARGEUR_BOUTON).on_hover_text(info);
+                continue;
+            }
+            // une action en cours sur la session désactive l'autre bouton
+            let occupe = en_cours.is_some();
+            let (actif, info): (bool, &str) = match editeur {
+                Editeur::VsCode if !(presente || ouverte) => (
+                    false,
+                    "Transcription effacée : la conversation ne peut plus être reprise",
+                ),
+                Editeur::VsCode if ouverte => (
+                    !occupe,
+                    "Afficher dans VS Code : met sa fenêtre au premier plan (session déjà ouverte)",
+                ),
+                Editeur::VsCode => (
+                    !occupe,
+                    "Reprendre dans VS Code : rouvre la conversation dans la fenêtre de son dossier, puis vérifie",
+                ),
+                Editeur::Zed if !presente => (
+                    false,
+                    "Transcription effacée : la conversation ne peut plus être reprise",
+                ),
+                Editeur::Zed if ouverte => (
+                    false,
+                    "Session ouverte dans VS Code : fermez-la avant de la reprendre dans Zed \
+                     (sinon deux programmes écriraient la même conversation)",
+                ),
+                Editeur::Zed => match refus_zed {
+                    Some(raison) => (false, raison),
+                    None => (
+                        !occupe,
+                        "Reprendre dans Zed : ouvre le dossier de la session dans Zed ; la conversation \
+                         se rouvre depuis l'historique de Claude Agent (horloge « Show Thread History »)",
+                    ),
+                },
+            };
+            let icone = match editeur {
+                Editeur::VsCode => Icone::VsCode,
+                Editeur::Zed => Icone::Zed,
+            };
+            // inactif, le bouton reste survolable : l'info-bulle donne la raison
+            let r = c::bouton_logo(ui, genre, icone, actif, LARGEUR_BOUTON).on_hover_text(info);
+            if actif && r.clicked() {
+                clic = Some(editeur);
+            }
+        }
+        clic
     }
 
     /// Liste vide : illustration et sortie utile.
@@ -2196,18 +2403,44 @@ fn point(ui: &mut egui::Ui, couleur: Color32) {
 
 /// Ligne de menu : icône, libellé, coche si choisie, survol animé.
 fn ligne_menu(ui: &mut egui::Ui, icone: Icone, texte: &str, coche: bool) -> egui::Response {
+    ligne_menu_active(ui, icone, texte, coche, true)
+}
+
+/// Ligne de menu, désactivable : inactive, elle reste survolable (info-bulle de la raison) et ses
+/// couleurs sont estompées par mélange opaque (les logos superposent des formes pleines).
+fn ligne_menu_active(
+    ui: &mut egui::Ui,
+    icone: Icone,
+    texte: &str,
+    coche: bool,
+    actif: bool,
+) -> egui::Response {
     let p = Palette::de(ui);
     let l = ui.available_width().max(180.0);
-    let (r, rep) = ui.allocate_exact_size(Vec2::new(l, 30.0), Sense::click());
-    let s = c::transition(ui, rep.id.with("survol"), rep.hovered());
+    let (r, rep) = ui.allocate_exact_size(
+        Vec2::new(l, 30.0),
+        if actif {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let s = c::transition(ui, rep.id.with("survol"), actif && rep.hovered());
     let painter = ui.painter();
     painter.rect_filled(r, 6.0, melange(Color32::TRANSPARENT, p.surface_survol, s));
-    let coul = if coche { p.accent } else { p.texte };
+    let estomper = |c: Color32| {
+        if actif {
+            c
+        } else {
+            melange(p.surface, c, 0.45)
+        }
+    };
+    let coul = estomper(if coche { p.accent } else { p.texte });
     icones::dessiner(
         painter,
         icone,
         Rect::from_center_size(Pos2::new(r.left() + 16.0, r.center().y), Vec2::splat(16.0)),
-        if coche { p.accent } else { p.texte_doux },
+        estomper(if coche { p.accent } else { p.texte_doux }),
     );
     painter.text(
         Pos2::new(r.left() + 34.0, r.center().y),
@@ -2224,7 +2457,11 @@ fn ligne_menu(ui: &mut egui::Ui, icone: Icone, texte: &str, coche: bool) -> egui
             p.accent,
         );
     }
-    rep.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if actif {
+        rep.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        rep
+    }
 }
 
 /// Ligne de menu d'une famille de couleurs : aperçu (volet, surface, accent) dans le mode affiché.
@@ -2527,6 +2764,47 @@ fn squelette(ui: &mut egui::Ui, progression: Option<(usize, usize)>) {
 }
 
 impl eframe::App for Appli {
+    /// Captures seulement (`--pointeur`, `--clic`) : pointeur et clic simulés, pour montrer un survol,
+    /// une info-bulle ou un menu ouvert. Rien n'est simulé hors capture.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.options.capture.is_none()
+            || (self.options.pointeur.is_none() && self.options.clic.is_none())
+        {
+            return;
+        }
+        // le vrai pointeur (souris de l'utilisateur au-dessus de la fenêtre) est ignoré : seul le
+        // pointeur simulé compte, envoyé une fois (un déplacement par image empêcherait l'info-bulle)
+        raw.events.retain(|e| {
+            !matches!(
+                e,
+                egui::Event::PointerMoved(_)
+                    | egui::Event::MouseMoved(_)
+                    | egui::Event::PointerButton { .. }
+                    | egui::Event::PointerGone
+                    | egui::Event::MouseWheel { .. }
+            )
+        });
+        if !self.capture_demandee {
+            return;
+        }
+        let pos = |(x, y): (f32, f32)| Pos2::new(x, y);
+        if self.images == 3
+            && let Some(p) = self.options.pointeur.or(self.options.clic)
+        {
+            raw.events.push(egui::Event::PointerMoved(pos(p)));
+        }
+        if let Some(p) = self.options.clic
+            && (self.images == 5 || self.images == 6)
+        {
+            raw.events.push(egui::Event::PointerButton {
+                pos: pos(p),
+                button: egui::PointerButton::Primary,
+                pressed: self.images == 5,
+                modifiers: Modifiers::NONE,
+            });
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.images += 1;
@@ -2561,7 +2839,13 @@ impl eframe::App for Appli {
                 self.images = self.images.min(1);
                 self.capture_demandee = true;
             }
-            if self.capture_demandee && self.images == 15 {
+            // pointeur simulé : attendre l'info-bulle (délai d'egui 0,5 s, puis fondu) et les transitions
+            let image_capture = if self.options.pointeur.is_some() || self.options.clic.is_some() {
+                180
+            } else {
+                15
+            };
+            if self.capture_demandee && self.images == image_capture {
                 let fait = self.capture_faite.clone();
                 ctx.request_screenshot(move |img| {
                     let _ = ecrire_png(&chemin, &img);

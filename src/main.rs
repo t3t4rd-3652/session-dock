@@ -37,8 +37,10 @@ Commandes :
   (aucune)                      interface graphique
   liste [--json]                projets et sessions (identifiants, états ; ni titre ni message)
   fenetres [--json]             fenêtres VS Code, verdict de repos, décision de fermeture
-  reprendre <uuid> [--dossier D] [--json]
-  ouvrir <dossier>
+  reprendre <uuid> [--dossier D] [--json] [--zed]
+                                --zed : ouvre le dossier de la session dans Zed (la conversation se
+                                rouvre depuis l'historique de Claude Agent, dans Zed)
+  ouvrir <dossier> [--zed]      dans VS Code, ou dans Zed avec --zed
   fermer <pid_hote>             demande de fermeture au compagnon (fenêtre au repos seulement)
   exporter                      copie lisible du catalogue
   sauver-et-redemarrer          sauvegarde les fenêtres ouvertes, demande confirmation puis redémarre
@@ -57,11 +59,14 @@ Options :
   --logs-vscode DIR    journaux de VS Code (défaut : <user-data-dir>\\logs ou %APPDATA%\\Code\\logs)
   --code-exe EXE       Code.exe
   --code-arg ARG       argument ajouté à chaque appel de Code.exe (répétable ; instance isolée)
+  --zed-exe EXE        CLI de Zed (défaut : %LOCALAPPDATA%\\Programs\\Zed\\bin\\zed.exe, sinon le PATH)
+  --zed-arg ARG        argument ajouté à chaque appel de zed.exe (répétable ; instance isolée)
   --theme clair|sombre|systeme   --palette cuivre|cobalt|jardin|graphite
   --reduit                       démarre caché, icône seule dans la zone de notification
   --tout-afficher   --filtre TEXTE
   --capture FICHIER.png --taille LxH    (capture de la fenêtre, puis fermeture)
   --reglages-ouverts   --cle-demarrage BASE    (captures : menu ouvert ; clé HKCU\\BASE\\Run de test)
+  --pointeur X,Y   --clic X,Y   (captures : survol ou clic simulé à cette position, en points)
   --cle-runonce BASE   (essais : clé HKCU\\BASE\\RunOnce de test au lieu de la vraie)
 ";
 
@@ -122,6 +127,17 @@ struct Args {
     a_blanc: bool,
     /// `--cle-runonce BASE` : clé `HKCU\BASE\RunOnce` de test au lieu de la vraie.
     cle_runonce: Option<String>,
+    /// `reprendre` et `ouvrir` dans Zed.
+    zed: bool,
+}
+
+/// « X,Y » en points (captures).
+fn position(v: &str) -> Result<(f32, f32), String> {
+    let (x, y) = v.split_once(',').ok_or("position attendue : X,Y")?;
+    Ok((
+        x.trim().parse().map_err(|_| "abscisse invalide")?,
+        y.trim().parse().map_err(|_| "ordonnée invalide")?,
+    ))
 }
 
 fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -134,6 +150,7 @@ fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         sans_redemarrer: false,
         a_blanc: false,
         cle_runonce: None,
+        zed: false,
     };
     let valeur = |it: &mut dyn Iterator<Item = String>, o: &str| {
         it.next()
@@ -151,6 +168,11 @@ fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--logs-vscode" => a.reglage.logs_vscode = Some(PathBuf::from(valeur(&mut it, &x)?)),
             "--code-exe" => a.reglage.code_exe = Some(PathBuf::from(valeur(&mut it, &x)?)),
             "--code-arg" => a.reglage.code_args.push(valeur(&mut it, &x)?),
+            "--zed-exe" => a.reglage.zed_exe = Some(PathBuf::from(valeur(&mut it, &x)?)),
+            "--zed-arg" => a.reglage.zed_args.push(valeur(&mut it, &x)?),
+            "--zed" => a.zed = true,
+            "--pointeur" => a.ui.pointeur = Some(position(&valeur(&mut it, &x)?)?),
+            "--clic" => a.ui.clic = Some(position(&valeur(&mut it, &x)?)?),
             "--theme" => {
                 let t = valeur(&mut it, &x)?;
                 if !["clair", "sombre", "systeme"].contains(&t.as_str()) {
@@ -312,6 +334,32 @@ fn principal() -> Result<ExitCode, String> {
                         format!("session {id} absente du catalogue (donner --dossier)")
                     })?,
             };
+            if a.zed {
+                let r = moteur::reprendre_zed(&sources, id, &dossier);
+                let mut e =
+                    session_dock::journal::Entree::nouvelle("reprendre-zed", r.issue.code());
+                e.session_id = Some(r.session_id.clone());
+                e.dossier = Some(r.dossier.clone());
+                e.details = vec![r.message()];
+                m.ecrire_journal(&e);
+                if a.json {
+                    sortie!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "session_id": r.session_id, "dossier": r.dossier, "editeur": "zed",
+                            "issue": r.issue.code(), "message": r.message(),
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    sortie!("{} [{}]", r.message(), r.issue.code());
+                }
+                return Ok(if r.issue == session_dock::zed::IssueZed::DossierOuvert {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                });
+            }
             let r = moteur::reprendre(
                 &sources,
                 id,
@@ -345,11 +393,18 @@ fn principal() -> Result<ExitCode, String> {
                 ExitCode::from(1)
             })
         }
-        ["ouvrir", d] => match moteur::ouvrir(&sources, d) {
+        ["ouvrir", d] => match if a.zed {
+            moteur::ouvrir_zed(&sources, d)
+        } else {
+            moteur::ouvrir(&sources, d)
+        } {
             Ok(m) => {
                 sortie!("{m}");
                 let j = session_dock::journal::Journal::nouveau(&sources.donnees);
-                let mut e = session_dock::journal::Entree::nouvelle("ouvrir", "ouvert");
+                let mut e = session_dock::journal::Entree::nouvelle(
+                    if a.zed { "ouvrir-zed" } else { "ouvrir" },
+                    "ouvert",
+                );
                 e.dossier = Some(session_dock::chemins::normaliser(d));
                 let _ = j.ecrire(&e);
                 Ok(ExitCode::SUCCESS)
