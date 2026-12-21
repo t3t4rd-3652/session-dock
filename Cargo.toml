@@ -28,6 +28,9 @@ uuid = { version = "1", features = ["v4"] }
 unicode-normalization = "0.1"
 png = "0.18"
 raw-window-handle = "0.6"
+# SQLite : base interne de Zed (synchro des fils) et état des espaces de travail de VS Code (onglets
+# Claude), en lecture seule pour VS Code. `bundled` : SQLite compilé dans l'exe, aucune DLL à installer.
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 # Icône de la zone de notification (menu Ouvrir / Quitter)

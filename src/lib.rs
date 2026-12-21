@@ -27,6 +27,7 @@ pub mod lien;
 #[cfg(windows)]
 pub mod liste_sauts;
 pub mod moteur;
+pub mod onglets_vscode;
 pub mod processus;
 #[cfg(windows)]
 pub mod redemarrage;
@@ -36,6 +37,7 @@ pub mod restauration_vscode;
 pub mod ui;
 pub mod vscode;
 pub mod zed;
+pub mod zed_synchro;
 #[cfg(windows)]
 pub mod zone_notification;
 

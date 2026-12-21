@@ -7,10 +7,13 @@ use crate::decouverte::{self, Bilan, Observation, Vue};
 use crate::fermeture::{self, IssueFermeture};
 use crate::journal::{Entree, Journal};
 use crate::lien::{LienSession, est_uuid};
+use crate::onglets_vscode;
 use crate::processus::Instantane;
 use crate::reprise::{self, DelaisReprise, Environnement, PresenceAction, Rapport};
+use crate::restauration_vscode;
 use crate::vscode::{CacheJournaux, CommandeCode};
 use crate::zed::{self, CommandeZed, EnvironnementZed, ErreurZed, IssueZed, RapportZed};
+use crate::zed_synchro::{self, Cible, IssueSynchro, Parametres, RapportSynchro, SessionVoulue};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::io;
@@ -281,6 +284,8 @@ struct EnvZedReel {
     sources: Sources,
     zed: CommandeZed,
     cache: CacheJournaux,
+    /// Vue de Session Dock (sessions vivantes des fenêtres VS Code, catalogue) pour la synchro.
+    vue: Option<Vue>,
 }
 
 impl EnvironnementZed for EnvZedReel {
@@ -303,16 +308,28 @@ impl EnvironnementZed for EnvZedReel {
     fn ouvrir_dans_zed(&mut self, dossier: &str) -> Result<(), ErreurZed> {
         self.zed.ouvrir_dossier(dossier, zed::DELAI_REPONSE)
     }
+    fn synchroniser(&mut self, dossier: &str) -> Option<String> {
+        let s = synchroniser_zed(&self.sources, self.vue.as_ref(), Some(dossier), false);
+        s.journaliser(&self.sources);
+        Some(s.message())
+    }
 }
 
 /// « Reprendre dans Zed » : seul point d'entrée de l'action Zed sur une session (voir [`zed::reprendre`]).
-pub fn reprendre_zed(sources: &Sources, session_id: &str, dossier: &str) -> RapportZed {
+/// `vue` : vue courante de Session Dock, pour la synchro des fils (sessions vivantes de VS Code).
+pub fn reprendre_zed(
+    sources: &Sources,
+    session_id: &str,
+    dossier: &str,
+    vue: Option<Vue>,
+) -> RapportZed {
     match &sources.zed {
         Some(z) => zed::reprendre(
             &mut EnvZedReel {
                 sources: sources.clone(),
                 zed: z.clone(),
                 cache: CacheJournaux::default(),
+                vue,
             },
             session_id,
             dossier,
@@ -321,12 +338,18 @@ pub fn reprendre_zed(sources: &Sources, session_id: &str, dossier: &str) -> Rapp
             session_id: session_id.into(),
             dossier: chemins::normaliser(dossier),
             issue: IssueZed::Refus("Zed introuvable (bin\\zed.exe)".into()),
+            synchro: None,
         },
     }
 }
 
-/// « Ouvrir dans Zed » : `zed --existing <dossier>` après contrôle de présence.
-pub fn ouvrir_zed(sources: &Sources, dossier: &str) -> Result<String, String> {
+/// « Ouvrir dans Zed » : contrôle de présence, synchro des fils du dossier ([`synchroniser_zed`]),
+/// puis `zed --existing <dossier>`. Rend le message d'ouverture et la synchro (faite ou non).
+pub fn ouvrir_zed(
+    sources: &Sources,
+    dossier: &str,
+    vue: Option<&Vue>,
+) -> Result<(String, SynchroZed), String> {
     let z = sources
         .zed
         .as_ref()
@@ -341,9 +364,229 @@ pub fn ouvrir_zed(sources: &Sources, dossier: &str) -> Result<String, String> {
         PresenceAction::HoteWslIndisponible => return Err("hôte WSL indisponible".into()),
         PresenceAction::DelaiDepasse => return Err("dossier injoignable (délai dépassé)".into()),
     }
+    let s = synchroniser_zed(sources, vue, Some(&n), false);
+    s.journaliser(sources);
     z.ouvrir_dossier(&n, zed::DELAI_REPONSE)
-        .map(|_| format!("dossier ouvert dans Zed : {n}"))
+        .map(|_| (format!("dossier ouvert dans Zed : {n}"), s))
         .map_err(|e| e.to_string())
+}
+
+/// Un processus Zed tourne-t-il (l'éditeur `Zed.exe`, ou sa CLI `zed.exe` qui attend une ouverture) ?
+pub fn zed_tourne() -> bool {
+    Instantane::prendre()
+        .tous()
+        .any(|p| p.nom.eq_ignore_ascii_case("zed.exe"))
+}
+
+/// Synchro VS Code → Zed : compte rendu et remarques (compteurs seulement).
+#[derive(Debug, Clone)]
+pub struct SynchroZed {
+    pub rapport: RapportSynchro,
+    /// Dossiers synchronisés.
+    pub dossiers: Vec<String>,
+    /// Remarques sur les sources (état de VS Code illisible, onglets écartés).
+    pub notes: Vec<String>,
+}
+
+impl SynchroZed {
+    fn refus(m: String) -> SynchroZed {
+        SynchroZed {
+            rapport: RapportSynchro {
+                issue: IssueSynchro::Refus(m),
+                voulues: 0,
+                desarchivees: 0,
+                inserees: 0,
+                rearchivees: 0,
+                ecarts: Default::default(),
+                rendues: 0,
+                sauvegarde: None,
+            },
+            dossiers: vec![],
+            notes: vec![],
+        }
+    }
+
+    pub fn message(&self) -> String {
+        let mut m = self.rapport.message();
+        if !self.notes.is_empty() {
+            m.push_str(" ; ");
+            m.push_str(&self.notes.join(" ; "));
+        }
+        m
+    }
+
+    /// Une conversation de VS Code n'a pas pu être montrée dans Zed (Zed ouvert, refus, échec).
+    pub fn a_signaler(&self) -> bool {
+        matches!(
+            self.rapport.issue,
+            IssueSynchro::ZedOuvert | IssueSynchro::Refus(_) | IssueSynchro::Echec(_)
+        )
+    }
+
+    pub fn journaliser(&self, sources: &Sources) {
+        let mut e = Entree::nouvelle("synchro-zed", self.rapport.issue.code());
+        if let [d] = self.dossiers.as_slice() {
+            e.dossier = Some(d.clone());
+        }
+        e.details = vec![self.message()];
+        let _ = Journal::nouveau(&sources.donnees).ecrire(&e);
+    }
+}
+
+/// Transcription `projects/*/<id>.jsonl`, si elle existe.
+fn fichier_transcription(racine_claude: &Path, id: &str) -> Option<std::path::PathBuf> {
+    if !est_uuid(id) {
+        return None;
+    }
+    std::fs::read_dir(racine_claude.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(format!("{id}.jsonl")))
+        .find(|p| p.is_file())
+}
+
+/// Sessions ouvertes dans VS Code pour `dossier` : onglets Claude de l'état de l'espace de travail
+/// (ce que VS Code rouvrirait) et sessions vivantes de ses fenêtres. Titre et dernière activité : du
+/// catalogue ; transcription : relevée sur le disque.
+fn voulues_du_dossier(
+    sources: &Sources,
+    vue: Option<&Vue>,
+    inv: &onglets_vscode::Inventaire,
+    dossier: &str,
+    notes: &mut Vec<String>,
+) -> Vec<SessionVoulue> {
+    let o = onglets_vscode::onglets(inv, dossier);
+    if let Some(e) = &o.erreur {
+        notes.push(e.clone());
+    }
+    if o.ecartes > 0 {
+        notes.push(format!(
+            "{} onglet(s) Claude illisible(s) ignoré(s)",
+            o.ecartes
+        ));
+    }
+    let mut ids = o.sessions;
+    let cle = chemins::cle(dossier);
+    if let Some(v) = vue {
+        for f in restauration_vscode::depuis_vue(v) {
+            for s in f.sessions {
+                if chemins::cle(&s.dossier) == cle && !ids.contains(&s.id) {
+                    ids.push(s.id);
+                }
+            }
+        }
+    }
+    ids.into_iter()
+        .map(|id| {
+            let cat = vue.and_then(|v| {
+                v.projets
+                    .iter()
+                    .flat_map(|p| p.sessions.iter())
+                    .find(|s| s.s.session_id.eq_ignore_ascii_case(&id))
+            });
+            let fichier = fichier_transcription(&sources.racine_claude, &id);
+            let activite = cat
+                .and_then(|s| s.s.derniere_activite.as_deref())
+                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                .map(|d| d.with_timezone(&Utc))
+                .or_else(|| {
+                    fichier
+                        .as_ref()
+                        .and_then(|f| std::fs::metadata(f).ok()?.modified().ok())
+                        .map(chrono::DateTime::<Utc>::from)
+                });
+            SessionVoulue {
+                titre: cat.and_then(|s| s.s.titre.clone()),
+                activite,
+                transcription: Some(fichier.is_some()),
+                id,
+            }
+        })
+        .collect()
+}
+
+/// Synchro VS Code → Zed (voir `zed_synchro`) d'un dossier, ou de tous (`None` : dossiers ayant des
+/// onglets Claude dans VS Code ou des sessions vivantes dans ses fenêtres, et dossiers que la synchro
+/// gère déjà). Écrit dans la base de Zed seulement si aucun processus Zed ne tourne.
+pub fn synchroniser_zed(
+    sources: &Sources,
+    vue: Option<&Vue>,
+    dossier: Option<&str>,
+    simulation: bool,
+) -> SynchroZed {
+    let base = zed_synchro::base_sous(&sources.zed_donnees);
+    let inv = onglets_vscode::inventorier(&sources.stockage_vscode);
+    let mut notes = Vec::new();
+    // dossiers vus par VS Code (forme normalisée), puis chemin tel que Zed le voit
+    let mut a_voir: Vec<String> = Vec::new();
+    match dossier {
+        Some(d) => {
+            let n = chemins::normaliser(d);
+            if matches!(chemins::hote(&n), Hote::Wsl { .. }) {
+                return SynchroZed::refus("projet WSL : non pris en charge dans Zed".into());
+            }
+            a_voir.push(n);
+        }
+        None => {
+            let mut ajouter = |d: String| {
+                if !a_voir.iter().any(|x| chemins::cle(x) == chemins::cle(&d)) {
+                    a_voir.push(d);
+                }
+            };
+            for e in &inv.espaces {
+                if !onglets_vscode::onglets_de(e).sessions.is_empty() {
+                    ajouter(e.dossier.clone());
+                }
+            }
+            if let Some(v) = vue {
+                for f in restauration_vscode::depuis_vue(v) {
+                    for s in f.sessions {
+                        ajouter(chemins::normaliser(&s.dossier));
+                    }
+                }
+            }
+            for d in zed_synchro::dossiers_geres(&sources.donnees, &base) {
+                ajouter(d);
+            }
+            a_voir.retain(|d| !matches!(chemins::hote(d), Hote::Wsl { .. }));
+        }
+    }
+    let mut cibles: Vec<Cible> = Vec::new();
+    for d in &a_voir {
+        let Some(z) = zed_synchro::chemin_zed(d) else {
+            if dossier.is_some() {
+                return SynchroZed::refus("dossier introuvable".into());
+            }
+            // dossier disparu : ses fils gérés restent rangeables sous le chemin enregistré
+            cibles.push(Cible {
+                dossier: d.clone(),
+                voulues: vec![],
+            });
+            continue;
+        };
+        if cibles.iter().any(|c| zed_synchro::egal_zed(&c.dossier, &z)) {
+            continue;
+        }
+        let voulues = voulues_du_dossier(sources, vue, &inv, d, &mut notes);
+        cibles.push(Cible {
+            dossier: z,
+            voulues,
+        });
+    }
+    let p = Parametres {
+        base: &base,
+        donnees: &sources.donnees,
+        simulation,
+        zed_tourne: &zed_tourne,
+        maintenant: Utc::now(),
+    };
+    let rapport = zed_synchro::synchroniser(&p, &cibles);
+    notes.dedup();
+    SynchroZed {
+        rapport,
+        dossiers: cibles.into_iter().map(|c| c.dossier).collect(),
+        notes,
+    }
 }
 
 /// « Fermer » une fenêtre : relecture, décision, catalogue écrit, demande au compagnon, vérification.

@@ -20,7 +20,9 @@ losing anything**.
   `vscode://anthropic.claude-code/open` link to the window of that folder, then checks that the
   conversation really came back (never a silent new conversation).
 - **Or in Zed**: each conversation also has a Zed button, and the project menu has *Ouvrir dans Zed*
-  (see [Zed](#zed) for what Zed allows today).
+  (see [Zed](#zed) for what Zed allows today). Before opening a folder, Session Dock puts in Zed's
+  threads sidebar the Claude Code conversations that were open in VS Code for that folder, and only
+  those, the way VS Code reopens its tabs.
 - **Never two copies of one session**: a conversation already open somewhere is brought to the front
   instead of being opened again.
 - **Safe closing**: with the companion extension, each VS Code window reports *idle*, *busy* or
@@ -121,7 +123,45 @@ whole history:
    panel.
 
 Session Dock passes `--existing` on purpose: without an explicit flag, Zed would write
-`cli_default_open_behavior` into your Zed `settings.json` the first time. Limits:
+`cli_default_open_behavior` into your Zed `settings.json` the first time.
+
+#### Same conversations as in VS Code (Zed sync)
+
+*Import Threads* brings **every** Claude Code conversation into Zed, archived. VS Code instead reopens,
+for each folder, the Claude Code tabs that were open in it. Just before opening a folder in Zed (Zed
+button of a conversation, *Ouvrir dans Zed*, or `session-dock synchro-zed`), Session Dock does the same
+in Zed's threads sidebar:
+
+- **What was open in VS Code**: the Claude Code tabs VS Code would reopen for that folder (VS Code's
+  workspace state, `%APPDATA%\Code\User\workspaceStorage\<hash>\state.vscdb`, read only), plus the
+  sessions running in open VS Code windows. Multi-root workspaces and remote folders are not read.
+- **Shown in Zed**: each of those conversations is unarchived in Zed; one missing from Zed (started
+  after your last import) is added the way *Import Threads* adds it.
+- **Put back**: a conversation that Session Dock itself showed, and that is no longer open in VS Code,
+  is archived again (still in Zed's history; nothing is ever deleted).
+- **Yours stay yours**: threads you unarchived yourself are never touched; a thread Session Dock
+  showed and that you then archived, deleted or used (sent a message) in Zed is never touched again;
+  threads of other agents or of other folders are never touched. Session Dock records what it did in
+  `%LOCALAPPDATA%\session-dock\donnees\zed-synchro.json`.
+
+This writes into Zed's internal database (`%LOCALAPPDATA%\Zed\db\0-stable\db.sqlite`, table
+`sidebar_threads`): Zed has no official way to do it. Safeguards:
+
+- **Only while Zed is closed.** Zed loads that table once at start-up and rewrites rows from memory, so
+  a change made while it runs would be lost. If any Zed process is running, nothing is written: the
+  folder still opens, and the message says the conversations were not synced (close Zed, then open the
+  folder again from Session Dock).
+- The table layout must be exactly the one of Zed 1.33 (columns and migration number); otherwise nothing
+  is written (*synchro Zed refusée*).
+- Before each write, `db.sqlite` (and its `-wal`, `-shm`) is copied to
+  `%LOCALAPPDATA%\session-dock\donnees\sauvegardes-zed\<date>\` (the 8 latest are kept). To undo, close
+  Zed and copy those files back into `%LOCALAPPDATA%\Zed\db\0-stable\`.
+- One transaction; every written row is read back and checked the way Zed reads it, otherwise nothing
+  is written. Running the sync twice changes nothing the second time.
+
+`session-dock synchro-zed --simulation [--dossier D]` shows what would change, without writing.
+
+Limits:
 
 - The Zed button is disabled while the conversation is open elsewhere (VS Code, a terminal): Zed's
   *Claude Agent* would otherwise write the same conversation as the other program.
@@ -171,6 +211,9 @@ session-dock fenetres                           VS Code windows, idle verdict an
 session-dock reprendre <uuid> [--json] [--zed]  resume a conversation (checked within 30 s);
                                                 --zed: open its folder in Zed instead
 session-dock ouvrir <folder> [--zed]            open a folder in VS Code (in Zed with --zed)
+session-dock synchro-zed [--dossier D] [--simulation] [--json]
+                                                Zed sync of one folder (all folders without
+                                                --dossier); --simulation: plan only
 session-dock fermer <extension host pid>        ask the companion to close ONE idle window
 session-dock exporter                           readable JSON copy of the catalogue
 session-dock sauver-et-redemarrer               save the desktop, confirm, restart (the menu entry)
@@ -182,9 +225,11 @@ session-dock version
 
 GUI options: `--theme clair|sombre|systeme`, `--palette cuivre|cobalt|jardin|graphite`, `--reduit`
 (start hidden in the tray), `--tout-afficher`, `--filtre TEXT`. Every location can be overridden with
-`--racine-claude`, `--donnees`, `--compagnon`, `--logs-vscode`, `--code-exe`, `--zed-exe` or the matching
-`SESSION_DOCK_*` environment variables (see `src/config.rs`); `--code-arg` and `--zed-arg` add an argument
-to every VS Code or Zed call (an isolated instance for tests). For screenshots only: `--pointeur X,Y`
+`--racine-claude`, `--donnees`, `--compagnon`, `--logs-vscode`, `--code-exe`, `--zed-exe`,
+`--zed-donnees` (Zed's data folder, for its database), `--stockage-vscode` (VS Code's
+`workspaceStorage`) or the matching `SESSION_DOCK_*` environment variables (see `src/config.rs`);
+`--code-arg` and `--zed-arg` add an argument to every VS Code or Zed call (an isolated instance for
+tests; their `--user-data-dir` also moves the VS Code state and the Zed database that are read). For screenshots only: `--pointeur X,Y`
 (simulated hover) and `--clic X,Y` (simulated click).
 
 ### Settings stored in the catalogue
@@ -223,7 +268,9 @@ Both are read only if they exist; Session Dock works fully without them.
 
 ## Working without Session Dock
 
-Session Dock changes nothing in Claude Code or VS Code, so you can stop using it at any time:
+Session Dock changes nothing in Claude Code or VS Code (in Zed, only the archived state of Claude
+threads, see [Zed sync](#same-conversations-as-in-vs-code-zed-sync)), so you can stop using it at any
+time:
 
 1. Reopen a project: VS Code › File › Open Recent (`Ctrl+R`), or `code <folder>`.
 2. Resume a conversation: from the Claude Code history panel in that window, or `claude --resume <id>`
@@ -251,9 +298,14 @@ cd compagnon; npm ci; npm test; npm run test:integration   # integration: downlo
 
 Session Dock retrouve, rouvre et reprend vos conversations Claude Code dans VS Code, sous Windows ; le
 bouton Zed de chaque conversation ouvre son dossier dans Zed, où elle se rouvre depuis l'historique des
-fils (*Show Thread History*, puis *Import Threads* la première fois). L'interface est en français. Installation : `scripts\installer.ps1` (simulation par défaut,
-`-Executer` pour agir). Le compagnon VS Code publie l'état de repos de chaque fenêtre et ne la ferme
-que sur demande vérifiée. Aucune donnée de Claude ni de VS Code n'est modifiée.
+fils (*Show Thread History*, puis *Import Threads* la première fois). Avant d'ouvrir un dossier dans
+Zed, Session Dock range dans la barre des fils de Zed les conversations qui étaient ouvertes dans VS Code
+pour ce dossier, et seulement elles (comme VS Code rouvre ses onglets) : il écrit pour cela dans la base
+interne de Zed, seulement Zed fermé, après une sauvegarde, sans jamais toucher aux fils que vous gérez
+dans Zed (`session-dock synchro-zed --simulation` montre le plan sans rien écrire). L'interface est en
+français. Installation : `scripts\installer.ps1` (simulation par défaut, `-Executer` pour agir). Le
+compagnon VS Code publie l'état de repos de chaque fenêtre et ne la ferme que sur demande vérifiée.
+Aucune donnée de Claude ni de VS Code n'est modifiée.
 
 ## License
 

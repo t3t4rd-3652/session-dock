@@ -22,6 +22,26 @@ pub struct Sources {
     pub code: Option<CommandeCode>,
     /// CLI de Zed (`bin\zed.exe`), `None` si Zed n'est pas installé.
     pub zed: Option<CommandeZed>,
+    /// Données de Zed (`%LOCALAPPDATA%\Zed`, ou `--user-data-dir` des arguments de Zed) : sa base
+    /// `db\0-stable\db.sqlite`, que la synchro des fils modifie (`zed_synchro`).
+    pub zed_donnees: PathBuf,
+    /// États des espaces de travail de VS Code (`%APPDATA%\Code\User\workspaceStorage`, ou
+    /// `<user-data-dir>\User\workspaceStorage`), lus pour les onglets Claude (`onglets_vscode`).
+    pub stockage_vscode: PathBuf,
+}
+
+/// Valeur de `--user-data-dir` dans des arguments d'éditeur (`--user-data-dir D` ou `--user-data-dir=D`).
+pub fn user_data_dir(args: &[String]) -> Option<PathBuf> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--user-data-dir" {
+            return it.next().map(PathBuf::from);
+        }
+        if let Some(v) = a.strip_prefix("--user-data-dir=") {
+            return Some(PathBuf::from(v));
+        }
+    }
+    None
 }
 
 fn env_chemin(v: &str) -> Option<PathBuf> {
@@ -47,6 +67,8 @@ pub struct Reglage {
     pub code_args: Vec<String>,
     pub zed_exe: Option<PathBuf>,
     pub zed_args: Vec<String>,
+    pub zed_donnees: Option<PathBuf>,
+    pub stockage_vscode: Option<PathBuf>,
 }
 
 impl Reglage {
@@ -74,6 +96,19 @@ impl Reglage {
                     .join("donnees")
             });
         let args = args_ou_env(self.code_args, "SESSION_DOCK_CODE_ARGS");
+        let stockage_vscode = self
+            .stockage_vscode
+            .or_else(|| env_chemin("SESSION_DOCK_STOCKAGE_VSCODE"))
+            .unwrap_or_else(|| {
+                user_data_dir(&args)
+                    .unwrap_or_else(|| {
+                        env_chemin("APPDATA")
+                            .unwrap_or_else(|| profil().join("AppData").join("Roaming"))
+                            .join("Code")
+                    })
+                    .join("User")
+                    .join("workspaceStorage")
+            });
         let code = CommandeCode::trouver(
             self.code_exe
                 .or_else(|| env_chemin("SESSION_DOCK_CODE_EXE")),
@@ -83,9 +118,19 @@ impl Reglage {
             .logs_vscode
             .or_else(|| env_chemin("SESSION_DOCK_LOGS_VSCODE"))
             .or_else(|| code.as_ref().and_then(CommandeCode::dossier_logs));
+        let zed_args = args_ou_env(self.zed_args, "SESSION_DOCK_ZED_ARGS");
+        let zed_donnees = self
+            .zed_donnees
+            .or_else(|| env_chemin("SESSION_DOCK_ZED_DONNEES"))
+            .or_else(|| user_data_dir(&zed_args))
+            .unwrap_or_else(|| {
+                env_chemin("LOCALAPPDATA")
+                    .unwrap_or_else(|| profil().join("AppData").join("Local"))
+                    .join("Zed")
+            });
         let zed = CommandeZed::trouver(
             self.zed_exe.or_else(|| env_chemin("SESSION_DOCK_ZED_EXE")),
-            args_ou_env(self.zed_args, "SESSION_DOCK_ZED_ARGS"),
+            zed_args,
         );
         Sources {
             racine_claude,
@@ -94,6 +139,8 @@ impl Reglage {
             donnees,
             code,
             zed,
+            zed_donnees,
+            stockage_vscode,
         }
     }
 }
@@ -134,6 +181,37 @@ mod tests {
         assert_eq!(s.donnees, PathBuf::from("C:\\T\\donnees"));
         // journaux déduits de --user-data-dir (instance isolée)
         assert_eq!(s.logs_vscode, Some(PathBuf::from("C:\\T\\ud").join("logs")));
+        // état des espaces de travail aussi
+        assert_eq!(
+            s.stockage_vscode,
+            PathBuf::from("C:\\T\\ud")
+                .join("User")
+                .join("workspaceStorage")
+        );
+    }
+
+    #[test]
+    fn donnees_de_zed_et_stockage_vscode() {
+        // --user-data-dir des arguments de Zed (instance isolée), même sans CLI trouvée
+        let s = Reglage {
+            zed_exe: Some(PathBuf::from("C:\\T\\absent\\zed.exe")),
+            zed_args: vec!["--user-data-dir=C:\\T\\zed".into()],
+            ..Default::default()
+        }
+        .resoudre();
+        assert_eq!(s.zed_donnees, PathBuf::from("C:\\T\\zed"));
+        // options explicites prioritaires sur les arguments
+        let s = Reglage {
+            zed_exe: Some(PathBuf::from("C:\\T\\absent\\zed.exe")),
+            zed_args: vec!["--user-data-dir".into(), "C:\\T\\zed".into()],
+            zed_donnees: Some("C:\\T\\autre".into()),
+            stockage_vscode: Some("C:\\T\\ws".into()),
+            ..Default::default()
+        }
+        .resoudre();
+        assert_eq!(s.zed_donnees, PathBuf::from("C:\\T\\autre"));
+        assert_eq!(s.stockage_vscode, PathBuf::from("C:\\T\\ws"));
+        assert_eq!(user_data_dir(&["--x".into()]), None);
     }
 
     #[test]

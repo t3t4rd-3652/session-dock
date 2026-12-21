@@ -737,6 +737,8 @@ mod tests {
             donnees: racine.join("d"),
             code: None,
             zed: None,
+            zed_donnees: racine.join("zed"),
+            stockage_vscode: racine.join("ws"),
         }
     }
 

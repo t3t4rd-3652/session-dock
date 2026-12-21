@@ -3,7 +3,8 @@
 //!
 //! Sans sous-commande : interface graphique. Sous-commandes (scripts, essais d'intégration) :
 //! `liste`, `fenetres`, `reprendre <uuid> [--dossier D]`, `ouvrir <dossier>`, `fermer <pid_hote>`,
-//! `exporter`, `version`. Les sorties n'affichent ni titre ni message de conversation.
+//! `synchro-zed [--dossier D] [--simulation]` (module `zed_synchro`), `exporter`, `version`. Les
+//! sorties n'affichent ni titre ni message de conversation.
 //!
 //! Sauvegarde du bureau et redémarrage (Windows, module `redemarrage`) :
 //! - `sauver-et-redemarrer` : entrée du menu de l'icône près de l'horloge (`redemarrage::ARG_SAUVER`) ; capture,
@@ -41,6 +42,11 @@ Commandes :
                                 --zed : ouvre le dossier de la session dans Zed (la conversation se
                                 rouvre depuis l'historique de Claude Agent, dans Zed)
   ouvrir <dossier> [--zed]      dans VS Code, ou dans Zed avec --zed
+  synchro-zed [--dossier D] [--simulation] [--json]
+                                range dans la barre des fils de Zed les conversations ouvertes dans
+                                VS Code pour D (sans --dossier : pour tous les dossiers) ; Zed fermé
+                                seulement ; --simulation : plan seul, rien écrit. Aussi fait par
+                                « reprendre --zed » et « ouvrir --zed », avant l'ouverture
   fermer <pid_hote>             demande de fermeture au compagnon (fenêtre au repos seulement)
   exporter                      copie lisible du catalogue
   sauver-et-redemarrer          sauvegarde les fenêtres ouvertes, demande confirmation puis redémarre
@@ -61,6 +67,10 @@ Options :
   --code-arg ARG       argument ajouté à chaque appel de Code.exe (répétable ; instance isolée)
   --zed-exe EXE        CLI de Zed (défaut : %LOCALAPPDATA%\\Programs\\Zed\\bin\\zed.exe, sinon le PATH)
   --zed-arg ARG        argument ajouté à chaque appel de zed.exe (répétable ; instance isolée)
+  --zed-donnees DIR    données de Zed, dont la base des fils db\\0-stable\\db.sqlite (défaut :
+                       --user-data-dir des --zed-arg, sinon %LOCALAPPDATA%\\Zed)
+  --stockage-vscode DIR  états des espaces de travail de VS Code (défaut : <user-data-dir>\\User\\
+                       workspaceStorage des --code-arg, sinon %APPDATA%\\Code\\User\\workspaceStorage)
   --theme clair|sombre|systeme   --palette cuivre|cobalt|jardin|graphite
   --reduit                       démarre caché, icône seule dans la zone de notification
   --tout-afficher   --filtre TEXTE
@@ -129,6 +139,8 @@ struct Args {
     cle_runonce: Option<String>,
     /// `reprendre` et `ouvrir` dans Zed.
     zed: bool,
+    /// `synchro-zed --simulation` : plan seul.
+    simulation: bool,
 }
 
 /// « X,Y » en points (captures).
@@ -151,6 +163,7 @@ fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         a_blanc: false,
         cle_runonce: None,
         zed: false,
+        simulation: false,
     };
     let valeur = |it: &mut dyn Iterator<Item = String>, o: &str| {
         it.next()
@@ -171,6 +184,11 @@ fn analyser(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--zed-exe" => a.reglage.zed_exe = Some(PathBuf::from(valeur(&mut it, &x)?)),
             "--zed-arg" => a.reglage.zed_args.push(valeur(&mut it, &x)?),
             "--zed" => a.zed = true,
+            "--zed-donnees" => a.reglage.zed_donnees = Some(PathBuf::from(valeur(&mut it, &x)?)),
+            "--stockage-vscode" => {
+                a.reglage.stockage_vscode = Some(PathBuf::from(valeur(&mut it, &x)?))
+            }
+            "--simulation" => a.simulation = true,
             "--pointeur" => a.ui.pointeur = Some(position(&valeur(&mut it, &x)?)?),
             "--clic" => a.ui.clic = Some(position(&valeur(&mut it, &x)?)?),
             "--theme" => {
@@ -323,7 +341,7 @@ fn principal() -> Result<ExitCode, String> {
         }
         ["reprendre", id] => {
             let mut m = Moteur::ouvrir(sources.clone());
-            let _ = m.actualiser(&mut |_, _| {});
+            let vue = m.actualiser(&mut |_, _| {});
             let dossier = match &a.dossier {
                 Some(d) => d.clone(),
                 None => m
@@ -335,7 +353,7 @@ fn principal() -> Result<ExitCode, String> {
                     })?,
             };
             if a.zed {
-                let r = moteur::reprendre_zed(&sources, id, &dossier);
+                let r = moteur::reprendre_zed(&sources, id, &dossier, Some(vue));
                 let mut e =
                     session_dock::journal::Entree::nouvelle("reprendre-zed", r.issue.code());
                 e.session_id = Some(r.session_id.clone());
@@ -394,7 +412,10 @@ fn principal() -> Result<ExitCode, String> {
             })
         }
         ["ouvrir", d] => match if a.zed {
-            moteur::ouvrir_zed(&sources, d)
+            // vue : sessions vivantes de VS Code, pour la synchro des fils faite avant l'ouverture
+            let vue = Moteur::ouvrir(sources.clone()).actualiser(&mut |_, _| {});
+            moteur::ouvrir_zed(&sources, d, Some(&vue))
+                .map(|(m, s)| format!("{m}\n{}", s.message()))
         } else {
             moteur::ouvrir(&sources, d)
         } {
@@ -414,6 +435,46 @@ fn principal() -> Result<ExitCode, String> {
                 Ok(ExitCode::from(1))
             }
         },
+        ["synchro-zed"] => {
+            let vue = Moteur::ouvrir(sources.clone()).actualiser(&mut |_, _| {});
+            let s =
+                moteur::synchroniser_zed(&sources, Some(&vue), a.dossier.as_deref(), a.simulation);
+            if !a.simulation {
+                s.journaliser(&sources);
+            }
+            let r = &s.rapport;
+            if a.json {
+                sortie!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "issue": r.issue.code(), "message": s.message(),
+                        "base": session_dock::zed_synchro::base_sous(&sources.zed_donnees),
+                        "dossiers": s.dossiers, "ouvertes_dans_vscode": r.voulues,
+                        "desarchivees": r.desarchivees, "inserees": r.inserees,
+                        "rearchivees": r.rearchivees, "rendues": r.rendues,
+                        "ecarts": r.ecarts.iter().map(|(e, n)| (e.libelle(), *n)).collect::<std::collections::BTreeMap<_, _>>(),
+                        "sauvegarde": r.sauvegarde,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                sortie!("{} dossier(s) · {}", s.dossiers.len(), s.message());
+                if let Some(d) = &r.sauvegarde {
+                    sortie!("sauvegarde de la base de Zed : {}", d.display());
+                }
+            }
+            use session_dock::zed_synchro::IssueSynchro;
+            Ok(
+                if matches!(
+                    r.issue,
+                    IssueSynchro::Ecrite | IssueSynchro::AJour | IssueSynchro::Simulation
+                ) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                },
+            )
+        }
         ["fermer", pid] => {
             let pid: u32 = pid.parse().map_err(|_| "PID d'hôte attendu")?;
             let m = std::sync::Mutex::new(Moteur::ouvrir(sources));

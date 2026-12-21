@@ -51,6 +51,13 @@ fn commande(t: &Path, args: &[&str]) -> Command {
             &t.join("absent").join("zed.exe").to_string_lossy(),
         ]);
     }
+    // jamais la vraie base de Zed ni le vrai état de VS Code (synchro des fils)
+    c.args([
+        "--zed-donnees",
+        &t.join("zed").to_string_lossy(),
+        "--stockage-vscode",
+        &t.join("vscode-stockage").to_string_lossy(),
+    ]);
     c
 }
 
@@ -197,6 +204,145 @@ fn zed_refus_et_codes_de_sortie() {
         .unwrap_or_default();
     assert!(j.contains("reprendre-zed"));
     assert!(!j.contains("TITRE-FACTICE") && !j.contains("MESSAGE-SECRET-FACTICE"));
+    // la synchro faite avant l'ouverture vise la base de test (absente ici) : refus motivé, journalisé
+    assert!(
+        j.contains("synchro-zed") && j.contains("zed-synchro-refus"),
+        "{j}"
+    );
+    assert!(!t.path().join("zed").exists(), "aucune base créée");
+}
+
+/// Base de Zed de test : table `sidebar_threads` au schéma final de Zed 1.33.0 et ses 12 migrations.
+fn base_zed(base: &Path, projet_zed: &str) {
+    fs::create_dir_all(base.parent().unwrap()).unwrap();
+    let c = rusqlite::Connection::open(base).unwrap();
+    c.pragma_update(None, "journal_mode", "WAL").unwrap();
+    c.execute_batch(
+        "CREATE TABLE migrations (domain TEXT, step INTEGER, migration TEXT);
+         CREATE TABLE sidebar_threads(thread_id BLOB PRIMARY KEY, session_id TEXT, agent_id TEXT,
+           title TEXT NOT NULL, updated_at TEXT NOT NULL, created_at TEXT, folder_paths TEXT,
+           folder_paths_order TEXT, archived INTEGER DEFAULT 0, main_worktree_paths TEXT,
+           main_worktree_paths_order TEXT, remote_connection TEXT, interacted_at TEXT,
+           title_override TEXT, delta_clones TEXT) STRICT;",
+    )
+    .unwrap();
+    for i in 0..12 {
+        c.execute(
+            "INSERT INTO migrations VALUES ('ThreadMetadataDb', ?1, 'x')",
+            [i],
+        )
+        .unwrap();
+    }
+    c.execute(
+        "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, folder_paths, \
+         folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order) \
+         VALUES (randomblob(16), ?1, 'claude-acp', 'TITRE-FACTICE', '2026-11-28T20:23:00+00:00', ?2, '0', 1, ?2, '0')",
+        [S1, projet_zed],
+    )
+    .unwrap();
+}
+
+/// État d'espace de travail de VS Code de test : un onglet Claude Code sur la session `S1`.
+fn espace_vscode(stockage: &Path, projet: &Path) {
+    let d = stockage.join("empreinte");
+    fs::create_dir_all(&d).unwrap();
+    let uri = format!(
+        "file:///{}",
+        projet
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replacen(':', "%3A", 1)
+    );
+    fs::write(
+        d.join("workspace.json"),
+        serde_json::json!({ "folder": uri }).to_string(),
+    )
+    .unwrap();
+    let etat = serde_json::json!({ "sessionID": S1 }).to_string();
+    let valeur =
+        serde_json::json!({ "viewType": "mainThreadWebview-claudeVSCodePanel", "state": etat })
+            .to_string();
+    let disposition = serde_json::json!({ "editorpart.state": { "serializedGrid": { "root": {
+        "type": "leaf", "data": { "editors": [ { "id": "workbench.editors.webviewInput", "value": valeur } ] } } } } })
+    .to_string();
+    let c = rusqlite::Connection::open(d.join("state.vscdb")).unwrap();
+    c.execute_batch("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);")
+        .unwrap();
+    c.execute(
+        "INSERT INTO ItemTable VALUES ('memento/workbench.parts.editor', ?1)",
+        [disposition],
+    )
+    .unwrap();
+}
+
+fn archivee(base: &Path) -> i64 {
+    rusqlite::Connection::open(base)
+        .unwrap()
+        .query_row(
+            "SELECT archived FROM sidebar_threads WHERE session_id = ?1",
+            [S1],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// `synchro-zed` sur une base de Zed et un état de VS Code synthétiques : simulation sans écriture,
+/// puis désarchivage de la session ouverte dans VS Code (sauf si un Zed tourne sur le poste : refus
+/// sans écriture), sortie sans titre.
+#[test]
+fn synchro_zed_simulation_puis_ecriture() {
+    let t = tempfile::tempdir().unwrap();
+    let projet = t.path().join("P");
+    jeu(&t.path().join("claude"), &projet);
+    let canon = fs::canonicalize(&projet).unwrap();
+    let canon = canon.to_string_lossy();
+    let projet_zed = canon.strip_prefix("\\\\?\\").unwrap_or(&canon);
+    let base = t
+        .path()
+        .join("zed")
+        .join("db")
+        .join("0-stable")
+        .join("db.sqlite");
+    base_zed(&base, projet_zed);
+    espace_vscode(&t.path().join("vscode-stockage"), &projet);
+    let dossier = projet.to_string_lossy().into_owned();
+    let o = session_dock(
+        t.path(),
+        &[
+            "synchro-zed",
+            "--dossier",
+            &dossier,
+            "--simulation",
+            "--json",
+        ],
+    );
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{s}");
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+    assert_eq!(v["issue"], "zed-synchro-simulation");
+    assert_eq!(v["ouvertes_dans_vscode"], 1);
+    assert_eq!(v["desarchivees"], 1);
+    assert_eq!(archivee(&base), 1, "simulation : rien écrit");
+    assert!(!s.contains("TITRE-FACTICE"));
+    let o = session_dock(t.path(), &["synchro-zed", "--dossier", &dossier, "--json"]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+    if v["issue"] == "zed-synchro-zed-ouvert" {
+        // un Zed tourne sur ce poste : refus sans écriture, code 1
+        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(archivee(&base), 1);
+        return;
+    }
+    assert_eq!(v["issue"], "zed-synchro-ecrite", "{s}");
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(archivee(&base), 0);
+    assert!(t.path().join("donnees").join("zed-synchro.json").is_file());
+    // idempotent
+    let o = session_dock(t.path(), &["synchro-zed", "--dossier", &dossier, "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["issue"], "zed-synchro-a-jour");
+    let j = fs::read_to_string(t.path().join("donnees").join("journal-actions.jsonl")).unwrap();
+    assert!(j.contains("zed-synchro-ecrite") && !j.contains("TITRE-FACTICE"));
 }
 
 #[test]

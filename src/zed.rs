@@ -12,6 +12,9 @@
 //! l'historique de Zed. Toute cette politique tient dans [`reprendre`] : c'est elle qu'il faudra
 //! changer le jour où Zed acceptera un identifiant de session.
 //!
+//! Juste avant l'ouverture, la synchro des fils (`zed_synchro`) range dans la barre des fils de Zed les
+//! conversations ouvertes dans VS Code pour ce dossier, et seulement elles (Zed fermé seulement).
+//!
 //! Lancement : `zed.exe [arguments propres] --existing <dossier>`. Le drapeau est explicite : sans
 //! lui, quand une fenêtre de Zed est ouverte et que `cli_default_open_behavior` n'est pas réglé, Zed
 //! **écrit** ce réglage dans le `settings.json` de l'utilisateur (`open_listener.rs:648`, `:773-798`).
@@ -187,6 +190,9 @@ pub trait EnvironnementZed {
     fn presence(&mut self, dossier: &str) -> PresenceAction;
     fn transcription_presente(&mut self, session_id: &str) -> bool;
     fn ouvrir_dans_zed(&mut self, dossier: &str) -> Result<(), ErreurZed>;
+    /// Synchro des fils du dossier dans la base de Zed (`zed_synchro`), juste avant l'ouverture ; rend
+    /// son compte rendu (compteurs seulement).
+    fn synchroniser(&mut self, dossier: &str) -> Option<String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,15 +222,21 @@ pub struct RapportZed {
     pub session_id: String,
     pub dossier: String,
     pub issue: IssueZed,
+    /// Compte rendu de la synchro des fils, faite avant l'ouverture (`None` : pas faite, refus).
+    pub synchro: Option<String>,
 }
 
 impl RapportZed {
     pub fn message(&self) -> String {
-        match &self.issue {
+        let m = match &self.issue {
             IssueZed::DossierOuvert => format!("dossier ouvert dans Zed : {}", self.dossier),
             IssueZed::Refus(m) => format!("refus : {m}"),
             IssueZed::Echec(m) => format!("échec : {m}"),
             IssueZed::NonVerifie(m) => format!("non vérifié : {m}"),
+        };
+        match &self.synchro {
+            Some(s) => format!("{m} ; {s}"),
+            None => m,
         }
     }
 }
@@ -251,13 +263,16 @@ pub fn marche_a_suivre(titre: Option<&str>) -> String {
 ///    client qui ne le demande pas, et Zed 1.33 ne le demande pas ; la conversation serait écrite par
 ///    deux processus.
 /// 3. Dossier joignable et transcription présente (sinon il n'y a rien à rouvrir).
-/// 4. `zed.exe --existing <dossier>` ; code de sortie 0 → dossier ouvert.
+/// 4. Synchro des fils du dossier (`zed_synchro` : conversations ouvertes dans VS Code affichées dans
+///    la barre des fils de Zed, Zed fermé seulement), quelle qu'en soit l'issue.
+/// 5. `zed.exe --existing <dossier>` ; code de sortie 0 → dossier ouvert.
 pub fn reprendre<E: EnvironnementZed>(env: &mut E, session_id: &str, dossier: &str) -> RapportZed {
     let dossier = chemins::normaliser(dossier);
     let fin = |issue: IssueZed| RapportZed {
         session_id: session_id.to_string(),
         dossier: dossier.clone(),
         issue,
+        synchro: None,
     };
     if !est_uuid(session_id) {
         return fin(IssueZed::Refus(
@@ -298,11 +313,14 @@ pub fn reprendre<E: EnvironnementZed>(env: &mut E, session_id: &str, dossier: &s
             "conversation effacée : rien à rouvrir dans Zed".into(),
         ));
     }
-    match env.ouvrir_dans_zed(&dossier) {
+    let synchro = env.synchroniser(&dossier);
+    let mut r = match env.ouvrir_dans_zed(&dossier) {
         Ok(()) => fin(IssueZed::DossierOuvert),
         Err(e @ ErreurZed::DelaiDepasse) => fin(IssueZed::NonVerifie(e.to_string())),
         Err(e) => fin(IssueZed::Echec(e.to_string())),
-    }
+    };
+    r.synchro = synchro;
+    r
 }
 
 #[cfg(test)]
@@ -468,6 +486,8 @@ mod tests {
         transcription: bool,
         reponse: Option<ErreurZed>,
         lances: Vec<String>,
+        /// Appels dans l'ordre : `synchro <dossier>` puis `ouvrir <dossier>`.
+        appels: Vec<String>,
     }
 
     impl Double {
@@ -478,6 +498,7 @@ mod tests {
                 transcription: true,
                 reponse: None,
                 lances: vec![],
+                appels: vec![],
             }
         }
     }
@@ -494,11 +515,38 @@ mod tests {
         }
         fn ouvrir_dans_zed(&mut self, d: &str) -> Result<(), ErreurZed> {
             self.lances.push(d.to_string());
+            self.appels.push(format!("ouvrir {d}"));
             match self.reponse.take() {
                 None => Ok(()),
                 Some(e) => Err(e),
             }
         }
+        fn synchroniser(&mut self, d: &str) -> Option<String> {
+            self.appels.push(format!("synchro {d}"));
+            Some("Zed : 1 conversation affichée de VS Code".into())
+        }
+    }
+
+    #[test]
+    fn synchro_juste_avant_l_ouverture_et_jamais_sur_refus() {
+        let mut e = Double::neuf();
+        let r = reprendre(&mut e, ID, "D:\\p");
+        assert_eq!(e.appels, vec!["synchro D:\\p", "ouvrir D:\\p"]);
+        assert!(
+            r.message().contains("1 conversation affichée"),
+            "{}",
+            r.message()
+        );
+        // ouverture en échec : la synchro faite est quand même rapportée
+        let mut e = Double::neuf();
+        e.reponse = Some(ErreurZed::Code(Some(1)));
+        assert!(reprendre(&mut e, ID, "D:\\p").synchro.is_some());
+        // refus : ni synchro ni ouverture
+        let mut e = Double::neuf();
+        e.ouverte = Some(4242);
+        let r = reprendre(&mut e, ID, "D:\\p");
+        assert!(e.appels.is_empty());
+        assert_eq!(r.synchro, None);
     }
 
     #[test]

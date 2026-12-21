@@ -307,7 +307,9 @@ fn travailleur(
                 let sources = verrou(&moteur).sources.clone();
                 let (m2, p2, c2) = (moteur.clone(), partage.clone(), ctx.clone());
                 std::thread::spawn(move || {
-                    let r = moteur::ouvrir_zed(&sources, &dossier);
+                    // vue courante : sessions vivantes de VS Code pour la synchro des fils de Zed
+                    let vue = verrou(&p2).vue.clone();
+                    let r = moteur::ouvrir_zed(&sources, &dossier, vue.as_ref());
                     let mut e =
                         Entree::nouvelle("ouvrir-zed", if r.is_ok() { "ouvert" } else { "refus" });
                     e.dossier = Some(crate::chemins::normaliser(&dossier));
@@ -316,7 +318,16 @@ fn travailleur(
                     }
                     verrou(&m2).ecrire_journal(&e);
                     match r {
-                        Ok(m) => verrou(&p2).annoncer(Ton::Succes, "Dossier ouvert dans Zed", &m),
+                        Ok((m, s)) if s.a_signaler() => verrou(&p2).annoncer(
+                            Ton::Info,
+                            "Dossier ouvert dans Zed, conversations non synchronisées",
+                            &format!("{m}. {}", premiere_majuscule(&s.message())),
+                        ),
+                        Ok((m, s)) => verrou(&p2).annoncer(
+                            Ton::Succes,
+                            "Dossier ouvert dans Zed",
+                            &format!("{m}. {}", premiere_majuscule(&s.message())),
+                        ),
                         Err(m) => verrou(&p2).annoncer(
                             Ton::Erreur,
                             "Ouverture dans Zed refusée",
@@ -348,7 +359,9 @@ fn travailleur(
                 let sources = verrou(&moteur).sources.clone();
                 let (m2, tx2, p2, c2) = (moteur.clone(), tx.clone(), partage.clone(), ctx.clone());
                 std::thread::spawn(move || {
-                    let r = moteur::reprendre_zed(&sources, &session_id, &dossier);
+                    // vue courante : sessions vivantes de VS Code pour la synchro des fils de Zed
+                    let vue = verrou(&p2).vue.clone();
+                    let r = moteur::reprendre_zed(&sources, &session_id, &dossier, vue);
                     {
                         let mut m = verrou(&m2);
                         m.sessions_en_cours.remove(&session_id);
@@ -364,11 +377,11 @@ fn travailleur(
                         crate::zed::IssueZed::DossierOuvert => {
                             p.issues
                                 .insert(session_id.clone(), (Editeur::Zed, true, Instant::now()));
-                            p.annoncer(
-                                Ton::Succes,
-                                "Projet ouvert dans Zed",
-                                &crate::zed::marche_a_suivre(titre.as_deref()),
-                            );
+                            let mut texte = crate::zed::marche_a_suivre(titre.as_deref());
+                            if let Some(s) = &r.synchro {
+                                texte = format!("{}. {texte}", premiere_majuscule(s));
+                            }
+                            p.annoncer(Ton::Succes, "Projet ouvert dans Zed", &texte);
                         }
                         // Zed a peut-être ouvert le dossier : ni coche ni croix, une information
                         crate::zed::IssueZed::NonVerifie(_) => p.annoncer(
