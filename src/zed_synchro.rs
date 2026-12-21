@@ -571,11 +571,11 @@ fn valider(c: &Connection, thread_id: &[u8], archivee: bool) -> Result<(), Strin
 }
 
 /// Nombre de lignes de **toute** la table que Zed ne pourrait pas lire. Une seule suffit pour que
-/// `list()` échoue et que la barre des fils reste vide (`thread_metadata_store.rs:1706-1708`) :
-/// `thread_id` de 16 octets exactement (`sqlez/src/bindable.rs:63-69`), dates RFC 3339
-/// (`:1951-1962`), `remote_connection` JSON (`:1964-1968` ; seule la syntaxe JSON est contrôlée ici,
-/// pas sa forme `RemoteConnectionOptions`). Les chemins et `delta_clones` sont lus sans échec
-/// (`:207-231`).
+/// `list()` échoue (sans filtre : toutes les lignes, `thread_metadata_store.rs:1691-1707`) et que la
+/// barre des fils reste vide : `thread_id` lu en `Uuid` de 16 octets exactement (`:1927`,
+/// `sqlez/src/bindable.rs:63-69` et `:366-369`), dates RFC 3339 (`:1951-1962`), `remote_connection`
+/// JSON (`:1964-1968` ; seule la syntaxe JSON est contrôlée ici, pas sa forme
+/// `RemoteConnectionOptions`). Les chemins et `delta_clones` sont lus sans échec (`:207-231`).
 pub fn illisibles_par_zed(c: &Connection) -> Result<usize, String> {
     let mut st = c
         .prepare(
@@ -892,10 +892,10 @@ impl RapportSynchro {
         };
         match &self.issue {
             IssueSynchro::Ecrite => avec_ecarts(format!("Zed : {}", changements())),
-            IssueSynchro::AJour if self.voulues == 0 && self.sources_incompletes > 0 => avec_ecarts(
-                "Zed : état de VS Code illisible ou introuvable pour ce dossier, rien n'est rangé"
-                    .into(),
-            ),
+            // des fils gérés seraient rangés si l'état de VS Code avait pu être lu
+            IssueSynchro::AJour if self.voulues == 0 && self.non_rangees > 0 => {
+                avec_ecarts("Zed : rien n'est rangé".into())
+            }
             IssueSynchro::AJour if self.voulues == 0 => {
                 "Zed : aucune conversation ouverte dans VS Code pour ce dossier".into()
             }
