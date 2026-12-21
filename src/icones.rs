@@ -397,8 +397,9 @@ pub fn formes(icone: Icone, rect: Rect, couleur: Color32) -> Vec<Shape> {
                 (20.5, 20.5),
                 (20.5, 8.0),
             ]);
-            t.ligne(&[(8.0, 13.0), (8.0, 8.0), (14.0, 8.0)]);
-            t.ligne(&[(16.0, 11.0), (16.0, 16.0), (10.0, 16.0)]);
+            // crochets intérieurs écartés de la diagonale (sinon le logo se lit comme une case barrée)
+            t.ligne(&[(8.0, 12.0), (8.0, 8.0), (13.0, 8.0)]);
+            t.ligne(&[(16.0, 12.0), (16.0, 16.0), (11.0, 16.0)]);
         }
     }
     formes

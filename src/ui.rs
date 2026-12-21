@@ -358,23 +358,33 @@ fn travailleur(
                         e.details = vec![r.message()];
                         m.ecrire_journal(&e);
                     }
-                    let ok = r.issue == crate::zed::IssueZed::DossierOuvert;
                     let mut p = verrou(&p2);
                     p.sessions_en_cours.remove(&session_id);
-                    p.issues
-                        .insert(session_id.clone(), (Editeur::Zed, ok, Instant::now()));
-                    if ok {
-                        p.annoncer(
-                            Ton::Succes,
-                            "Projet ouvert dans Zed",
-                            &crate::zed::marche_a_suivre(titre.as_deref()),
-                        );
-                    } else {
-                        p.annoncer(
-                            Ton::Erreur,
-                            "Reprise dans Zed impossible",
+                    match &r.issue {
+                        crate::zed::IssueZed::DossierOuvert => {
+                            p.issues
+                                .insert(session_id.clone(), (Editeur::Zed, true, Instant::now()));
+                            p.annoncer(
+                                Ton::Succes,
+                                "Projet ouvert dans Zed",
+                                &crate::zed::marche_a_suivre(titre.as_deref()),
+                            );
+                        }
+                        // Zed a peut-être ouvert le dossier : ni coche ni croix, une information
+                        crate::zed::IssueZed::NonVerifie(_) => p.annoncer(
+                            Ton::Info,
+                            "Ouverture dans Zed non confirmée",
                             &premiere_majuscule(&r.message()),
-                        );
+                        ),
+                        _ => {
+                            p.issues
+                                .insert(session_id.clone(), (Editeur::Zed, false, Instant::now()));
+                            p.annoncer(
+                                Ton::Erreur,
+                                "Reprise dans Zed impossible",
+                                &premiere_majuscule(&r.message()),
+                            );
+                        }
                     }
                     drop(p);
                     c2.request_repaint();
@@ -1872,8 +1882,8 @@ impl Appli {
                 ),
                 Editeur::Zed if ouverte => (
                     false,
-                    "Session ouverte dans VS Code : fermez-la avant de la reprendre dans Zed \
-                     (sinon deux programmes écriraient la même conversation)",
+                    "Session ouverte dans un autre programme (VS Code, terminal…) : fermez-la avant \
+                     de la reprendre dans Zed (sinon deux programmes écriraient la même conversation)",
                 ),
                 Editeur::Zed => match refus_zed {
                     Some(raison) => (false, raison),
