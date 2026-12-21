@@ -325,7 +325,8 @@ Zed, Session Dock range dans la barre des fils de Zed les conversations qui éta
 pour ce dossier, et seulement elles (comme VS Code rouvre ses onglets) : il écrit pour cela dans la base
 interne de Zed, seulement Zed fermé, après une sauvegarde, sans jamais toucher aux fils que vous gérez
 dans Zed (`session-dock synchro-zed --simulation` montre le plan sans rien écrire). La synchro ne passe
-que si Session Dock ouvre le dossier, et un groupe replié de la barre des fils n'affiche pas ses fils. L'interface est en
+que si Session Dock ouvre le dossier, et Zed n'affiche les fils que si sa barre des fils est ouverte (icône
+en bas à gauche) et le groupe du dossier déplié. L'interface est en
 français. Installation : `scripts\installer.ps1` (simulation par défaut, `-Executer` pour agir). Le
 compagnon VS Code publie l'état de repos de chaque fenêtre et ne la ferme que sur demande vérifiée.
 Aucune donnée de Claude ni de VS Code n'est modifiée.

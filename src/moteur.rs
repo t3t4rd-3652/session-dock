@@ -569,6 +569,11 @@ pub fn synchroniser_zed(
             None
         }
     };
+    // verrou pris avant de lire le registre : les dossiers gérés et l'écriture voient le même registre
+    let verrou = match zed_synchro::verrouiller(&sources.donnees, ATTENTE_VERROU_SYNCHRO) {
+        Ok(v) => v,
+        Err(e) => return SynchroZed::refus(e),
+    };
     for d in zed_synchro::dossiers_geres(&sources.donnees, &base) {
         ajouter(&mut a_voir, d);
     }
@@ -605,7 +610,8 @@ pub fn synchroniser_zed(
         maintenant: Utc::now(),
         attente_verrou: ATTENTE_VERROU_SYNCHRO,
     };
-    let rapport = zed_synchro::synchroniser(&p, &cibles);
+    let rapport = zed_synchro::synchroniser_sous_verrou(&p, &cibles, &verrou);
+    drop(verrou);
     // Une session affichée dans Zed mais encore tenue par un `claude` vivant (VS Code, terminal) :
     // la rouvrir dans Zed ferait écrire la même conversation par deux programmes (et Zed rouvre au
     // démarrage le dernier fil actif d'un espace s'il n'est pas archivé). On le dit.

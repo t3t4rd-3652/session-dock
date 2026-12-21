@@ -286,10 +286,11 @@ pub struct OngletsDossier {
 
 impl OngletsDossier {
     /// La liste dit-elle tout ce que VS Code rouvrirait ? Faux si l'espace est introuvable, l'état
-    /// illisible ou verrouillé, ou la disposition jamais enregistrée : alors l'absence d'une session
-    /// ne prouve pas que son onglet est fermé (rien n'est réarchivé).
+    /// illisible ou verrouillé, la disposition jamais enregistrée ou un onglet Claude illisible (sa
+    /// session reste inconnue) : alors l'absence d'une session ne prouve pas que son onglet est fermé
+    /// (rien n'est réarchivé).
     pub fn fiable(&self) -> bool {
-        self.trouve && self.lu && self.erreur.is_none()
+        self.trouve && self.lu && self.erreur.is_none() && self.ecartes == 0
     }
 }
 
@@ -447,6 +448,29 @@ mod tests {
         assert_eq!(e.sessions, vec![A.to_string()]);
         assert_eq!((e.sans_session, e.illisibles), (4, 3));
         assert!(sessions_des_editeurs("{").is_err());
+    }
+
+    #[test]
+    fn onglet_illisible_liste_non_fiable() {
+        let lue = OngletsDossier {
+            sessions: vec![A.to_string()],
+            trouve: true,
+            lu: true,
+            ..Default::default()
+        };
+        assert!(lue.fiable());
+        // un onglet Claude illisible peut tenir une session gérée : rien ne doit être réarchivé
+        let un_illisible = OngletsDossier {
+            ecartes: 1,
+            ..lue.clone()
+        };
+        assert!(!un_illisible.fiable());
+        // un onglet neuf (sans conversation) ne cache aucune session : la liste reste fiable
+        let un_neuf = OngletsDossier {
+            sans_session: 1,
+            ..lue
+        };
+        assert!(un_neuf.fiable());
     }
 
     fn espace(stockage: &Path, nom: &str, uri_cle: &str, uri: &str, valeur: Option<&str>) {

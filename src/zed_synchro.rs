@@ -574,8 +574,22 @@ fn valider(c: &Connection, thread_id: &[u8], archivee: bool) -> Result<(), Strin
 /// `list()` échoue (sans filtre : toutes les lignes, `thread_metadata_store.rs:1691-1707`) et que la
 /// barre des fils reste vide : `thread_id` lu en `Uuid` de 16 octets exactement (`:1927`,
 /// `sqlez/src/bindable.rs:63-69` et `:366-369`), dates RFC 3339 (`:1951-1962`), `remote_connection`
-/// JSON (`:1964-1968` ; seule la syntaxe JSON est contrôlée ici, pas sa forme
-/// `RemoteConnectionOptions`). Les chemins et `delta_clones` sont lus sans échec (`:207-231`).
+/// JSON (`:1964-1968`) d'un `RemoteConnectionOptions`, enum à étiquette externe
+/// (`remote/src/remote_client.rs:1407-1414`) : objet d'une seule clé `Ssh`, `Wsl` ou `Docker` (le
+/// contenu de la variante n'est pas contrôlé). Les chemins et `delta_clones` sont lus sans échec
+/// (`:207-231`).
+/// `remote_connection` que Zed désérialiserait : objet d'une seule clé `Ssh`, `Wsl` ou `Docker`.
+fn connexion_lisible(j: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(j) {
+        Ok(serde_json::Value::Object(o)) => {
+            o.len() == 1
+                && o.keys()
+                    .all(|k| matches!(k.as_str(), "Ssh" | "Wsl" | "Docker"))
+        }
+        _ => false,
+    }
+}
+
 pub fn illisibles_par_zed(c: &Connection) -> Result<usize, String> {
     let mut st = c
         .prepare(
@@ -599,9 +613,7 @@ pub fn illisibles_par_zed(c: &Connection) -> Result<usize, String> {
             && maj.as_deref().is_some_and(date)
             && cree.is_some_and(|d| d.as_deref().is_none_or(date))
             && interagi.is_some_and(|d| d.as_deref().is_none_or(date))
-            && distante.is_some_and(|j| {
-                j.is_none_or(|j| serde_json::from_str::<serde_json::Value>(&j).is_ok())
-            });
+            && distante.is_some_and(|j| j.as_deref().is_none_or(connexion_lisible));
         if !lisible {
             n += 1;
         }
@@ -1066,10 +1078,20 @@ fn retirer_du_registre(reg: &mut RegistreBase, plan: &Plan) {
 ///    validation, puis registre écrit.
 pub fn synchroniser(p: &Parametres<'_>, cibles: &[Cible]) -> RapportSynchro {
     // registre et base lus puis écrits sous le même verrou, du début à la fin
-    let _verrou = match verrouiller(p.donnees, p.attente_verrou) {
+    let verrou = match verrouiller(p.donnees, p.attente_verrou) {
         Ok(v) => v,
         Err(e) => return RapportSynchro::depuis(IssueSynchro::Refus(e), None),
     };
+    synchroniser_sous_verrou(p, cibles, &verrou)
+}
+
+/// Comme [`synchroniser`], le verrou déjà pris par l'appelant : il a choisi les `cibles` d'après le
+/// registre lu sous ce même verrou ([`dossiers_geres`]).
+pub fn synchroniser_sous_verrou(
+    p: &Parametres<'_>,
+    cibles: &[Cible],
+    _verrou: &Verrou,
+) -> RapportSynchro {
     let chemin_reg = p.donnees.join(NOM_REGISTRE);
     let mut registre = match lire_registre(&chemin_reg) {
         Ok(r) => r,
@@ -1727,6 +1749,28 @@ mod tests {
         // état relu : rangement normal
         let r = synchro(&b, &[cible(D1, &[])], false);
         assert_eq!(r.rearchivees, 2);
+    }
+
+    #[test]
+    fn connexion_distante_forme_de_zed() {
+        for ok in [
+            r#"{"Ssh":{"host":"h"}}"#,
+            r#"{"Wsl":{"distro_name":"d"}}"#,
+            r#"{"Docker":{}}"#,
+        ] {
+            assert!(connexion_lisible(ok), "{ok}");
+        }
+        for ko in [
+            "{}",
+            "{",
+            "null",
+            "[]",
+            r#""Ssh""#,
+            r#"{"Mock":{}}"#,
+            r#"{"Ssh":{},"Wsl":{}}"#,
+        ] {
+            assert!(!connexion_lisible(ko), "{ko}");
+        }
     }
 
     #[test]
