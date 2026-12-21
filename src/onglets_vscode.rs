@@ -83,24 +83,34 @@ fn decoder_pourcent(s: &str) -> Option<String> {
     String::from_utf8(v).ok()
 }
 
-/// Identifiants des sessions des onglets Claude Code d'une disposition d'éditeurs (valeur de
-/// [`CLE_EDITEURS`]), en minuscules, sans doublon, dans l'ordre de la disposition. Rend aussi le nombre
-/// d'onglets Claude écartés (état illisible ou identifiant invalide).
-pub fn sessions_des_editeurs(json: &str) -> Result<(Vec<String>, usize), String> {
+/// Onglets Claude Code d'une disposition d'éditeurs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Editeurs {
+    /// Sessions, en minuscules, sans doublon, dans l'ordre de la disposition.
+    pub sessions: Vec<String>,
+    /// Onglets Claude dont l'état ne se lit pas (JSON invalide, identifiant non UUID).
+    pub illisibles: usize,
+    /// Onglets Claude sans conversation enregistrée (onglet neuf : pas d'état, ou état sans
+    /// `sessionID`) : rien à afficher dans Zed.
+    pub sans_session: usize,
+}
+
+/// Onglets Claude Code d'une disposition d'éditeurs (valeur de [`CLE_EDITEURS`]).
+pub fn sessions_des_editeurs(json: &str) -> Result<Editeurs, String> {
     let v: Value =
         serde_json::from_str(json).map_err(|_| "disposition des éditeurs illisible".to_string())?;
-    let mut ids = Vec::new();
-    let mut ecartes = 0;
-    parcourir(&v, &mut |editeur| match session_de_l_editeur(editeur) {
-        Ok(Some(id)) => {
-            if !ids.contains(&id) {
-                ids.push(id);
+    let mut r = Editeurs::default();
+    parcourir(&v, &mut |editeur| match onglet_claude(editeur) {
+        Some(OngletClaude::Session(id)) => {
+            if !r.sessions.contains(&id) {
+                r.sessions.push(id);
             }
         }
-        Ok(None) => {}
-        Err(()) => ecartes += 1,
+        Some(OngletClaude::SansSession) => r.sans_session += 1,
+        Some(OngletClaude::Illisible) => r.illisibles += 1,
+        None => {}
     });
-    Ok((ids, ecartes))
+    Ok(r)
 }
 
 /// Appelle `f` sur chaque élément d'un tableau `editors`, à toute profondeur (grille d'éditeurs).
@@ -122,32 +132,43 @@ fn parcourir(v: &Value, f: &mut dyn FnMut(&Value)) {
     }
 }
 
-/// `Ok(Some(id))` : onglet Claude Code avec sa session ; `Ok(None)` : autre éditeur ; `Err(())` :
-/// onglet Claude Code dont la session ne se lit pas.
-fn session_de_l_editeur(e: &Value) -> Result<Option<String>, ()> {
+/// Ce que porte un onglet Claude Code.
+enum OngletClaude {
+    Session(String),
+    SansSession,
+    Illisible,
+}
+
+/// `None` : autre éditeur qu'un onglet Claude Code.
+fn onglet_claude(e: &Value) -> Option<OngletClaude> {
     if e.get("id").and_then(Value::as_str) != Some(EDITEUR_WEBVIEW) {
-        return Ok(None);
+        return None;
     }
-    let Some(valeur) = e
+    let valeur = e
         .get("value")
         .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-    else {
-        return Ok(None);
-    };
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())?;
     if valeur.get("viewType").and_then(Value::as_str) != Some(VUE_CLAUDE) {
-        return Ok(None);
+        return None;
     }
-    let etat = valeur
-        .get("state")
-        .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .ok_or(())?;
-    let id = etat.get("sessionID").and_then(Value::as_str).ok_or(())?;
-    if !est_uuid(id) {
-        return Err(());
+    // onglet neuf : la vue web n'a encore rien enregistré
+    let etat = match valeur.get("state") {
+        None | Some(Value::Null) => return Some(OngletClaude::SansSession),
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(v) => v,
+            Err(_) => return Some(OngletClaude::Illisible),
+        },
+        Some(_) => return Some(OngletClaude::Illisible),
+    };
+    if !etat.is_object() {
+        return Some(OngletClaude::Illisible);
     }
-    Ok(Some(id.to_ascii_lowercase()))
+    Some(match etat.get("sessionID") {
+        None | Some(Value::Null) => OngletClaude::SansSession,
+        Some(Value::String(s)) if s.is_empty() => OngletClaude::SansSession,
+        Some(Value::String(s)) if est_uuid(s) => OngletClaude::Session(s.to_ascii_lowercase()),
+        Some(_) => OngletClaude::Illisible,
+    })
 }
 
 /// Valeur de [`CLE_EDITEURS`] dans un `state.vscdb`, en lecture seule. `Ok(None)` : clé absente (aucun
@@ -251,13 +272,28 @@ pub fn inventorier(stockage: &Path) -> Inventaire {
 pub struct OngletsDossier {
     /// Sessions des onglets, en minuscules, sans doublon.
     pub sessions: Vec<String>,
-    /// Onglets Claude écartés (état illisible).
+    /// Onglets Claude dont l'état ne se lit pas.
     pub ecartes: usize,
-    /// Erreur de lecture de l'état (base verrouillée, illisible).
+    /// Onglets Claude neufs, sans conversation enregistrée.
+    pub sans_session: usize,
+    /// Erreur de lecture de l'état (base verrouillée plus d'une seconde, illisible).
     pub erreur: Option<String>,
+    /// Un espace de travail de VS Code existe pour ce dossier.
+    pub trouve: bool,
+    /// Sa disposition des éditeurs a été lue (clé présente et JSON valide).
+    pub lu: bool,
 }
 
-/// Onglets Claude Code de l'espace d'un dossier de l'inventaire (aucun espace : liste vide).
+impl OngletsDossier {
+    /// La liste dit-elle tout ce que VS Code rouvrirait ? Faux si l'espace est introuvable, l'état
+    /// illisible ou verrouillé, ou la disposition jamais enregistrée : alors l'absence d'une session
+    /// ne prouve pas que son onglet est fermé (rien n'est réarchivé).
+    pub fn fiable(&self) -> bool {
+        self.trouve && self.lu && self.erreur.is_none()
+    }
+}
+
+/// Onglets Claude Code de l'espace d'un dossier de l'inventaire (aucun espace : liste vide, non fiable).
 pub fn onglets(inv: &Inventaire, dossier: &str) -> OngletsDossier {
     let cle = chemins::cle(dossier);
     let Some(esp) = inv.espaces.iter().find(|e| chemins::cle(&e.dossier) == cle) else {
@@ -268,22 +304,28 @@ pub fn onglets(inv: &Inventaire, dossier: &str) -> OngletsDossier {
 
 /// Onglets Claude Code d'un espace.
 pub fn onglets_de(esp: &Espace) -> OngletsDossier {
+    let trouve = OngletsDossier {
+        trouve: true,
+        ..Default::default()
+    };
     match lire_disposition(&esp.base) {
-        Ok(None) => OngletsDossier::default(),
+        Ok(None) => trouve,
         Ok(Some(json)) => match sessions_des_editeurs(&json) {
-            Ok((sessions, ecartes)) => OngletsDossier {
-                sessions,
-                ecartes,
-                erreur: None,
+            Ok(e) => OngletsDossier {
+                sessions: e.sessions,
+                ecartes: e.illisibles,
+                sans_session: e.sans_session,
+                lu: true,
+                ..trouve
             },
             Err(e) => OngletsDossier {
                 erreur: Some(e),
-                ..Default::default()
+                ..trouve
             },
         },
         Err(e) => OngletsDossier {
             erreur: Some(e),
-            ..Default::default()
+            ..trouve
         },
     }
 }
@@ -372,25 +414,38 @@ mod tests {
             vec![editeur_claude(A), autre, markdown],
             vec![editeur_claude(&B.to_uppercase()), editeur_claude(A)],
         ]);
-        let (ids, ecartes) = sessions_des_editeurs(&json).unwrap();
-        assert_eq!(ids, vec![A.to_string(), B.to_string()]);
-        assert_eq!(ecartes, 0);
+        let e = sessions_des_editeurs(&json).unwrap();
+        assert_eq!(e.sessions, vec![A.to_string(), B.to_string()]);
+        assert_eq!((e.illisibles, e.sans_session), (0, 0));
     }
 
     #[test]
-    fn onglet_claude_illisible_ecarte_et_compte() {
-        let sans_id = serde_json::json!({"id": EDITEUR_WEBVIEW, "value": serde_json::json!({"viewType": VUE_CLAUDE, "state": "{\"isFullEditor\":true}"}).to_string()});
-        let mauvais_id = editeur_claude("pas-un-uuid");
-        let etat_casse = serde_json::json!({"id": EDITEUR_WEBVIEW, "value": serde_json::json!({"viewType": VUE_CLAUDE, "state": "{"}).to_string()});
-        let json = disposition(vec![vec![
-            sans_id,
-            mauvais_id,
-            etat_casse,
-            editeur_claude(A),
-        ]]);
-        let (ids, ecartes) = sessions_des_editeurs(&json).unwrap();
-        assert_eq!(ids, vec![A.to_string()]);
-        assert_eq!(ecartes, 3);
+    fn onglet_claude_neuf_ou_illisible_compte_a_part() {
+        let claude = |etat: Option<&str>| {
+            let mut v = serde_json::json!({"viewType": VUE_CLAUDE});
+            if let Some(s) = etat {
+                v["state"] = serde_json::Value::String(s.into());
+            }
+            serde_json::json!({"id": EDITEUR_WEBVIEW, "value": v.to_string()})
+        };
+        // onglets neufs : pas d'état, état sans sessionID, sessionID vide ou nul
+        let neufs = [
+            claude(None),
+            claude(Some("{\"isFullEditor\":true}")),
+            claude(Some("{\"sessionID\":\"\"}")),
+            claude(Some("{\"sessionID\":null}")),
+        ];
+        // illisibles : JSON cassé, identifiant non UUID, état qui n'est pas un objet
+        let illisibles = [
+            claude(Some("{")),
+            editeur_claude("pas-un-uuid"),
+            claude(Some("[1]")),
+        ];
+        let mut eds: Vec<Value> = neufs.into_iter().chain(illisibles).collect();
+        eds.push(editeur_claude(A));
+        let e = sessions_des_editeurs(&disposition(vec![eds])).unwrap();
+        assert_eq!(e.sessions, vec![A.to_string()]);
+        assert_eq!((e.sans_session, e.illisibles), (4, 3));
         assert!(sessions_des_editeurs("{").is_err());
     }
 
@@ -443,9 +498,23 @@ mod tests {
         let o = onglets(&inv, "d:\\projets\\DEMO\\");
         assert_eq!(o.sessions, vec![B.to_string()]);
         assert_eq!(o.erreur, None);
-        // espace sans disposition enregistrée, dossier inconnu : rien
-        assert_eq!(onglets(&inv, "C:\\vide"), OngletsDossier::default());
+        assert!(o.fiable());
+        // espace sans disposition enregistrée, dossier inconnu : rien, et liste non fiable (rien à
+        // réarchiver d'après elle)
+        let vide = onglets(&inv, "C:\\vide");
+        assert!(vide.sessions.is_empty() && vide.trouve && !vide.fiable());
         assert_eq!(onglets(&inv, "C:\\inconnu"), OngletsDossier::default());
+        assert!(!onglets(&inv, "C:\\inconnu").fiable());
+        // disposition enregistrée sans aucun onglet Claude : fiable (tous fermés)
+        espace(
+            s,
+            "h6",
+            "folder",
+            "file:///c%3A/sans-claude",
+            Some(&disposition(vec![vec![]])),
+        );
+        let o = onglets(&inventorier(s), "C:\\sans-claude");
+        assert!(o.sessions.is_empty() && o.fiable());
         // stockage absent : inventaire vide
         assert_eq!(inventorier(&s.join("absent")), Inventaire::default());
     }
@@ -464,5 +533,25 @@ mod tests {
         let o = onglets(&inventorier(t.path()), "C:\\p");
         assert!(o.sessions.is_empty());
         assert!(o.erreur.is_some());
+        assert!(!o.fiable(), "état illisible : rien ne doit être réarchivé");
+    }
+
+    #[test]
+    fn base_verrouillee_signalee_non_fiable() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("h");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("workspace.json"), r#"{"folder":"file:///c%3A/p"}"#).unwrap();
+        base_vscode(
+            &d.join("state.vscdb"),
+            Some(&disposition(vec![vec![editeur_claude(A)]])),
+        );
+        // VS Code en pleine écriture : verrou exclusif tenu plus longtemps que l'attente (1 s)
+        let c = Connection::open(d.join("state.vscdb")).unwrap();
+        c.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let o = onglets(&inventorier(t.path()), "C:\\p");
+        assert!(o.erreur.is_some() && !o.fiable(), "{o:?}");
+        c.execute_batch("COMMIT;").unwrap();
+        assert!(onglets(&inventorier(t.path()), "C:\\p").fiable());
     }
 }

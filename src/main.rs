@@ -452,6 +452,8 @@ fn principal() -> Result<ExitCode, String> {
                         "dossiers": s.dossiers, "ouvertes_dans_vscode": r.voulues,
                         "desarchivees": r.desarchivees, "inserees": r.inserees,
                         "rearchivees": r.rearchivees, "rendues": r.rendues,
+                        "non_rangees": r.non_rangees, "sources_incompletes": r.sources_incompletes,
+                        "notes": s.notes,
                         "ecarts": r.ecarts.iter().map(|(e, n)| (e.libelle(), *n)).collect::<std::collections::BTreeMap<_, _>>(),
                         "sauvegarde": r.sauvegarde,
                     }))

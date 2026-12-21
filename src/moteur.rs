@@ -372,18 +372,22 @@ pub fn ouvrir_zed(
 }
 
 /// Un processus Zed tourne-t-il (l'éditeur `Zed.exe`, ou sa CLI `zed.exe` qui attend une ouverture) ?
-pub fn zed_tourne() -> bool {
-    Instantane::prendre()
-        .tous()
-        .any(|p| p.nom.eq_ignore_ascii_case("zed.exe"))
+/// `None` : liste des processus illisible ou incomplète (la synchro n'écrit pas).
+pub fn zed_tourne() -> Option<bool> {
+    Instantane::prendre_verifie().map(|i| i.tous().any(|p| p.nom.eq_ignore_ascii_case("zed.exe")))
 }
+
+/// Attente maximale du verrou de la synchro (une autre synchro en cours).
+const ATTENTE_VERROU_SYNCHRO: Duration = Duration::from_secs(15);
 
 /// Synchro VS Code → Zed : compte rendu et remarques (compteurs seulement).
 #[derive(Debug, Clone)]
 pub struct SynchroZed {
     pub rapport: RapportSynchro,
-    /// Dossiers synchronisés.
+    /// Dossiers synchronisés (le dossier demandé, puis ceux que la synchro gère déjà).
     pub dossiers: Vec<String>,
+    /// Dossier demandé (`None` : tous).
+    pub demande: Option<String>,
     /// Remarques sur les sources (état de VS Code illisible, onglets écartés).
     pub notes: Vec<String>,
 }
@@ -391,17 +395,9 @@ pub struct SynchroZed {
 impl SynchroZed {
     fn refus(m: String) -> SynchroZed {
         SynchroZed {
-            rapport: RapportSynchro {
-                issue: IssueSynchro::Refus(m),
-                voulues: 0,
-                desarchivees: 0,
-                inserees: 0,
-                rearchivees: 0,
-                ecarts: Default::default(),
-                rendues: 0,
-                sauvegarde: None,
-            },
+            rapport: RapportSynchro::depuis(IssueSynchro::Refus(m), None),
             dossiers: vec![],
+            demande: None,
             notes: vec![],
         }
     }
@@ -425,9 +421,7 @@ impl SynchroZed {
 
     pub fn journaliser(&self, sources: &Sources) {
         let mut e = Entree::nouvelle("synchro-zed", self.rapport.issue.code());
-        if let [d] = self.dossiers.as_slice() {
-            e.dossier = Some(d.clone());
-        }
+        e.dossier = self.demande.clone();
         e.details = vec![self.message()];
         let _ = Journal::nouveau(&sources.donnees).ecrire(&e);
     }
@@ -457,24 +451,37 @@ fn session_vivante(vue: Option<&Vue>, id: &str) -> bool {
 
 /// Sessions ouvertes dans VS Code pour `dossier` : onglets Claude de l'état de l'espace de travail
 /// (ce que VS Code rouvrirait) et sessions vivantes de ses fenêtres. Titre et dernière activité : du
-/// catalogue ; transcription : relevée sur le disque.
+/// catalogue ; transcription : relevée sur le disque. Le booléen dit si la liste est complète
+/// (état de VS Code trouvé et lu, voir `OngletsDossier::fiable`) : sinon rien n'est réarchivé.
 fn voulues_du_dossier(
     sources: &Sources,
     vue: Option<&Vue>,
     inv: &onglets_vscode::Inventaire,
     dossier: &str,
     notes: &mut Vec<String>,
-) -> Vec<SessionVoulue> {
+) -> (Vec<SessionVoulue>, bool) {
     let o = onglets_vscode::onglets(inv, dossier);
+    let nom = chemins::nom_court(dossier);
     if let Some(e) = &o.erreur {
-        notes.push(e.clone());
+        notes.push(format!("{nom} : {e}"));
+    } else if !o.trouve {
+        notes.push(format!(
+            "{nom} : aucun état de VS Code pour ce dossier (jamais ouvert dans VS Code ?)"
+        ));
     }
     if o.ecartes > 0 {
         notes.push(format!(
-            "{} onglet(s) Claude illisible(s) ignoré(s)",
+            "{nom} : {} onglet(s) Claude illisible(s) ignoré(s)",
             o.ecartes
         ));
     }
+    if o.sans_session > 0 {
+        notes.push(format!(
+            "{nom} : {} onglet(s) Claude neuf(s), sans conversation",
+            o.sans_session
+        ));
+    }
+    let fiable = o.fiable();
     let mut ids = o.sessions;
     let cle = chemins::cle(dossier);
     if let Some(v) = vue {
@@ -486,7 +493,8 @@ fn voulues_du_dossier(
             }
         }
     }
-    ids.into_iter()
+    let voulues = ids
+        .into_iter()
         .map(|id| {
             let cat = vue.and_then(|v| {
                 v.projets
@@ -512,12 +520,14 @@ fn voulues_du_dossier(
                 id,
             }
         })
-        .collect()
+        .collect();
+    (voulues, fiable)
 }
 
 /// Synchro VS Code → Zed (voir `zed_synchro`) d'un dossier, ou de tous (`None` : dossiers ayant des
-/// onglets Claude dans VS Code ou des sessions vivantes dans ses fenêtres, et dossiers que la synchro
-/// gère déjà). Écrit dans la base de Zed seulement si aucun processus Zed ne tourne.
+/// onglets Claude dans VS Code ou des sessions vivantes dans ses fenêtres). Les dossiers que la
+/// synchro gère déjà sont toujours repris aussi : Zed peut les rouvrir dans la même barre des fils.
+/// Écrit dans la base de Zed seulement si aucun processus Zed ne tourne (liste des processus lue).
 pub fn synchroniser_zed(
     sources: &Sources,
     vue: Option<&Vue>,
@@ -529,58 +539,62 @@ pub fn synchroniser_zed(
     let mut notes = Vec::new();
     // dossiers vus par VS Code (forme normalisée), puis chemin tel que Zed le voit
     let mut a_voir: Vec<String> = Vec::new();
-    match dossier {
+    let ajouter = |a_voir: &mut Vec<String>, d: String| {
+        if !a_voir.iter().any(|x| chemins::cle(x) == chemins::cle(&d)) {
+            a_voir.push(d);
+        }
+    };
+    let demande = match dossier {
         Some(d) => {
             let n = chemins::normaliser(d);
             if matches!(chemins::hote(&n), Hote::Wsl { .. }) {
                 return SynchroZed::refus("projet WSL : non pris en charge dans Zed".into());
             }
-            a_voir.push(n);
+            ajouter(&mut a_voir, n.clone());
+            Some(n)
         }
         None => {
-            let mut ajouter = |d: String| {
-                if !a_voir.iter().any(|x| chemins::cle(x) == chemins::cle(&d)) {
-                    a_voir.push(d);
-                }
-            };
             for e in &inv.espaces {
                 if !onglets_vscode::onglets_de(e).sessions.is_empty() {
-                    ajouter(e.dossier.clone());
+                    ajouter(&mut a_voir, e.dossier.clone());
                 }
             }
             if let Some(v) = vue {
                 for f in restauration_vscode::depuis_vue(v) {
                     for s in f.sessions {
-                        ajouter(chemins::normaliser(&s.dossier));
+                        ajouter(&mut a_voir, chemins::normaliser(&s.dossier));
                     }
                 }
             }
-            for d in zed_synchro::dossiers_geres(&sources.donnees, &base) {
-                ajouter(d);
-            }
-            a_voir.retain(|d| !matches!(chemins::hote(d), Hote::Wsl { .. }));
+            None
         }
+    };
+    for d in zed_synchro::dossiers_geres(&sources.donnees, &base) {
+        ajouter(&mut a_voir, d);
     }
+    a_voir.retain(|d| !matches!(chemins::hote(d), Hote::Wsl { .. }));
     let mut cibles: Vec<Cible> = Vec::new();
     for d in &a_voir {
         let Some(z) = zed_synchro::chemin_zed(d) else {
-            if dossier.is_some() {
+            if demande.as_deref() == Some(d.as_str()) {
                 return SynchroZed::refus("dossier introuvable".into());
             }
-            // dossier disparu : ses fils gérés restent rangeables sous le chemin enregistré
+            // dossier disparu : rien n'est réarchivé d'après lui (absence non prouvée)
             cibles.push(Cible {
                 dossier: d.clone(),
                 voulues: vec![],
+                fiable: false,
             });
             continue;
         };
         if cibles.iter().any(|c| zed_synchro::egal_zed(&c.dossier, &z)) {
             continue;
         }
-        let voulues = voulues_du_dossier(sources, vue, &inv, d, &mut notes);
+        let (voulues, fiable) = voulues_du_dossier(sources, vue, &inv, d, &mut notes);
         cibles.push(Cible {
             dossier: z,
             voulues,
+            fiable,
         });
     }
     let p = Parametres {
@@ -589,6 +603,7 @@ pub fn synchroniser_zed(
         simulation,
         zed_tourne: &zed_tourne,
         maintenant: Utc::now(),
+        attente_verrou: ATTENTE_VERROU_SYNCHRO,
     };
     let rapport = zed_synchro::synchroniser(&p, &cibles);
     // Une session affichée dans Zed mais encore tenue par un `claude` vivant (VS Code, terminal) :
@@ -609,6 +624,7 @@ pub fn synchroniser_zed(
     SynchroZed {
         rapport,
         dossiers: cibles.into_iter().map(|c| c.dossier).collect(),
+        demande,
         notes,
     }
 }

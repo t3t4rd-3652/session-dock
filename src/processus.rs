@@ -78,6 +78,16 @@ impl Instantane {
         }
     }
 
+    /// Instantané réel vérifié : `None` si la liste des processus est illisible ou incomplète (un
+    /// contrôle « tel programme est fermé » ne doit pas conclure sur une liste vide).
+    pub fn prendre_verifie() -> Option<Instantane> {
+        Some(Instantane {
+            procs: systeme::lister_verifie()?,
+            debuts: Mutex::new(HashMap::new()),
+            fictif: false,
+        })
+    }
+
     /// Instantané réel du système.
     pub fn prendre() -> Instantane {
         Instantane {
@@ -150,12 +160,24 @@ mod systeme {
     };
 
     pub fn lister() -> HashMap<u32, InfoProcessus> {
+        enumerer().unwrap_or_default()
+    }
+
+    /// Liste complète, ou `None` si l'instantané échoue ou ne contient pas ce processus (liste
+    /// tronquée ou illisible).
+    pub fn lister_verifie() -> Option<HashMap<u32, InfoProcessus>> {
+        // une énumération complète contient forcément ce processus
+        enumerer().filter(|m| m.contains_key(&std::process::id()))
+    }
+
+    /// Énumération brute ; `None` si l'instantané ne s'ouvre pas.
+    fn enumerer() -> Option<HashMap<u32, InfoProcessus>> {
         let mut m = HashMap::new();
         // SAFETY : appels Win32 documentés ; la structure est initialisée avec sa taille, le handle fermé.
         unsafe {
             let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if h == INVALID_HANDLE_VALUE || h.is_null() {
-                return m;
+                return None;
             }
             let mut e: PROCESSENTRY32W = std::mem::zeroed();
             e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -179,7 +201,7 @@ mod systeme {
             }
             CloseHandle(h);
         }
-        m
+        Some(m)
     }
 
     pub fn debut(pid: u32) -> Option<u64> {
@@ -234,6 +256,9 @@ mod systeme {
     pub fn lister() -> HashMap<u32, InfoProcessus> {
         HashMap::new()
     }
+    pub fn lister_verifie() -> Option<HashMap<u32, InfoProcessus>> {
+        None
+    }
     pub fn premier_plan() -> Option<super::FenetrePremierPlan> {
         None
     }
@@ -263,6 +288,13 @@ mod tests {
         assert!(!i.correspond(99, None));
         assert_eq!(i.parent(10), Some(1));
         assert_eq!(i.nom(11), Some("notepad.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn instantane_verifie_contient_ce_processus() {
+        let i = Instantane::prendre_verifie().expect("liste des processus lisible");
+        assert!(i.vivant(std::process::id()));
     }
 
     #[cfg(windows)]

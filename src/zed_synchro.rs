@@ -36,13 +36,17 @@
 //! - ligne que Session Dock avait désarchivée ou insérée, et qui n'est plus ouverte dans VS Code →
 //!   réarchivée. Seules ces lignes-là : un registre ([`NOM_REGISTRE`], dans les données de Session Dock)
 //!   garde ce que Session Dock a fait. Si l'utilisateur a repris la ligne dans Zed (archivée, supprimée, ou
-//!   `interacted_at` changé depuis), elle sort du registre pour toujours (« rendue ») ;
+//!   `interacted_at` changé depuis), elle sort du registre pour toujours (« rendue »). Réarchivage
+//!   seulement si l'état de VS Code du dossier a été lu ([`Cible::fiable`]) ;
 //! - jamais un autre agent, jamais une ligne non archivée que Session Dock n'a pas désarchivée, jamais
-//!   une suppression, jamais une autre colonne que `archived` sur une ligne existante.
+//!   une ligne archivée déjà utilisée dans Zed (`interacted_at` non NULL : l'import le laisse NULL),
+//!   jamais une suppression, jamais une autre colonne que `archived` sur une ligne existante.
 //!
-//! Garde-fous (voir [`synchroniser`]) : schéma exact (colonnes et dernière migration), sauvegarde
-//! horodatée des fichiers de la base avant toute écriture (rotation bornée), une seule transaction
-//! `IMMEDIATE`, contrôle « Zed fermé » juste avant, relecture validée avant validation ; idempotent.
+//! Garde-fous (voir [`synchroniser`]) : une synchro à la fois (verrou fichier), schéma exact (colonnes
+//! et dernière migration), table entière lisible par Zed, sauvegarde horodatée des fichiers de la base
+//! avant toute écriture (la première et les plus récentes gardées), une seule transaction `IMMEDIATE`,
+//! contrôle « Zed fermé » (liste des processus lue) juste avant, relecture validée avant validation ;
+//! idempotent.
 
 use crate::atomique;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -173,6 +177,10 @@ pub struct Cible {
     /// Dossier tel que Zed le voit ([`chemin_zed`]).
     pub dossier: String,
     pub voulues: Vec<SessionVoulue>,
+    /// Liste `voulues` complète : l'état de VS Code du dossier a été trouvé et lu. Sinon (illisible,
+    /// verrouillé, espace introuvable, dossier disparu), rien n'est réarchivé pour ce dossier : une
+    /// absence de la liste ne prouve pas qu'un onglet est fermé.
+    pub fiable: bool,
 }
 
 /// Ligne désarchivée ou insérée par Session Dock.
@@ -272,6 +280,9 @@ pub enum Ecart {
     AutreAgent,
     /// Absente de Zed et transcription absente ou inconnue : rien à rouvrir.
     SansTranscription,
+    /// Archivée et déjà utilisée dans Zed (`interacted_at` renseigné ; l'import le laisse toujours
+    /// NULL, `thread_import.rs:881`) : archivée par l'utilisateur, jamais désarchivée.
+    ArchiveeParVous,
 }
 
 impl Ecart {
@@ -279,6 +290,7 @@ impl Ecart {
         match self {
             Ecart::DejaVisible => "déjà visibles",
             Ecart::Rendue => "gérées dans Zed par vous",
+            Ecart::ArchiveeParVous => "utilisées puis archivées dans Zed par vous",
             Ecart::AutreDossier => "rangées sous un autre dossier dans Zed",
             Ecart::AutreAgent => "portées par un autre agent",
             Ecart::SansTranscription => "sans transcription",
@@ -298,6 +310,10 @@ pub struct Plan {
     pub ecarts: BTreeMap<Ecart, usize>,
     /// Sessions ouvertes dans VS Code pour les cibles.
     pub voulues: usize,
+    /// Lignes gérées qui seraient réarchivées, laissées telles quelles faute d'état de VS Code fiable.
+    pub non_rangees: usize,
+    /// Cibles dont l'état de VS Code n'a pas pu être lu ([`Cible::fiable`] faux).
+    pub sources_incompletes: usize,
 }
 
 impl Plan {
@@ -337,6 +353,7 @@ pub fn planifier(
     let rendus: HashSet<&str> = reg.rendus.iter().map(|r| r.session_id.as_str()).collect();
     let par_thread = |h: &str| lignes.iter().find(|l| hex(&l.thread_id) == h);
     let mut rendues_ici: HashSet<String> = HashSet::new();
+    plan.sources_incompletes = cibles.iter().filter(|c| !c.fiable).count();
 
     // 1. Lignes déjà gérées des dossiers visés : reprises par l'utilisateur, ou plus ouvertes dans VS Code.
     for g in &reg.geres {
@@ -361,6 +378,8 @@ pub fn planifier(
             Some(l) if l.interacted_at != g.interacted_at => {
                 rendre("fil utilisé dans Zed", &mut plan, &mut rendues_ici)
             }
+            // état de VS Code illisible ou introuvable : l'absence ne prouve pas la fermeture
+            Some(_) if !voulue && !c.fiable => plan.non_rangees += 1,
             Some(l) if !voulue => plan.operations.push(Operation::Rearchiver {
                 thread_id: l.thread_id.clone(),
                 session_id: g.session_id.clone(),
@@ -411,6 +430,8 @@ pub fn planifier(
                 [l] if !l.archived => ecart(Ecart::DejaVisible, &mut plan),
                 // déjà traitée au point 1 (archivée par l'utilisateur) : jamais deux opérations
                 [_] if geres.contains(v.id.as_str()) => ecart(Ecart::Rendue, &mut plan),
+                // déjà utilisée dans Zed puis archivée : c'est l'utilisateur qui l'a rangée
+                [l] if l.interacted_at.is_some() => ecart(Ecart::ArchiveeParVous, &mut plan),
                 [_] if v.transcription == Some(false) => ecart(Ecart::SansTranscription, &mut plan),
                 [l] => plan.operations.push(Operation::Desarchiver {
                     thread_id: l.thread_id.clone(),
@@ -549,6 +570,56 @@ fn valider(c: &Connection, thread_id: &[u8], archivee: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// Nombre de lignes de **toute** la table que Zed ne pourrait pas lire. Une seule suffit pour que
+/// `list()` échoue et que la barre des fils reste vide (`thread_metadata_store.rs:1706-1708`) :
+/// `thread_id` de 16 octets exactement (`sqlez/src/bindable.rs:63-69`), dates RFC 3339
+/// (`:1951-1962`), `remote_connection` JSON (`:1964-1968` ; seule la syntaxe JSON est contrôlée ici,
+/// pas sa forme `RemoteConnectionOptions`). Les chemins et `delta_clones` sont lus sans échec
+/// (`:207-231`).
+pub fn illisibles_par_zed(c: &Connection) -> Result<usize, String> {
+    let mut st = c
+        .prepare(
+            "SELECT thread_id, updated_at, created_at, interacted_at, remote_connection \
+             FROM sidebar_threads",
+        )
+        .map_err(|e| format!("fils illisibles ({e})"))?;
+    let date = |s: &str| DateTime::parse_from_rfc3339(s).is_ok();
+    let mut n = 0;
+    let mut lignes = st.query([]).map_err(|e| format!("fils illisibles ({e})"))?;
+    while let Some(r) = lignes
+        .next()
+        .map_err(|e| format!("fils illisibles ({e})"))?
+    {
+        let tid = r.get::<_, Vec<u8>>(0).ok();
+        let maj = r.get::<_, String>(1).ok();
+        let cree = r.get::<_, Option<String>>(2).ok();
+        let interagi = r.get::<_, Option<String>>(3).ok();
+        let distante = r.get::<_, Option<String>>(4).ok();
+        let lisible = tid.is_some_and(|t| t.len() == 16)
+            && maj.as_deref().is_some_and(date)
+            && cree.is_some_and(|d| d.as_deref().is_none_or(date))
+            && interagi.is_some_and(|d| d.as_deref().is_none_or(date))
+            && distante.is_some_and(|j| {
+                j.is_none_or(|j| serde_json::from_str::<serde_json::Value>(&j).is_ok())
+            });
+        if !lisible {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Refus si une ligne existante est illisible par Zed : la synchro ne réparerait rien.
+fn table_lisible(c: &Connection) -> Result<(), String> {
+    match illisibles_par_zed(c)? {
+        0 => Ok(()),
+        n => Err(format!(
+            "{n} fil(s) de la base de Zed déjà illisible(s) par Zed (date ou identifiant invalide) : \
+             sa barre des fils ne peut pas s'afficher ; rien n'est écrit"
+        )),
+    }
+}
+
 /// Applique le plan dans la transaction : chaque opération touche exactement une ligne, puis chaque
 /// ligne touchée est relue et validée. Rend l'`interacted_at` de chaque ligne désarchivée ou insérée.
 pub fn appliquer(
@@ -684,8 +755,9 @@ fn est_nom_sauvegarde(n: &str) -> bool {
         })
 }
 
-/// Garde les `garder` sauvegardes les plus récentes ; supprime les autres par leur chemin exact (seuls les
-/// dossiers au nom de sauvegarde sont visés).
+/// Garde la toute première sauvegarde (l'état d'avant la première synchro) et les `garder` plus
+/// récentes ; supprime les autres par leur chemin exact (seuls les dossiers au nom de sauvegarde sont
+/// visés).
 pub fn rotation(dossier: &Path, garder: usize) -> io::Result<()> {
     let mut noms: Vec<String> = fs::read_dir(dossier)?
         .flatten()
@@ -694,9 +766,11 @@ pub fn rotation(dossier: &Path, garder: usize) -> io::Result<()> {
         .filter(|n| est_nom_sauvegarde(n))
         .collect();
     noms.sort();
-    let n = noms.len().saturating_sub(garder);
-    for vieux in &noms[..n] {
-        fs::remove_dir_all(dossier.join(vieux))?;
+    if noms.len() > garder + 1 {
+        let fin = noms.len() - garder;
+        for vieux in &noms[1..fin] {
+            fs::remove_dir_all(dossier.join(vieux))?;
+        }
     }
     Ok(())
 }
@@ -741,11 +815,15 @@ pub struct RapportSynchro {
     pub rearchivees: usize,
     pub ecarts: BTreeMap<Ecart, usize>,
     pub rendues: usize,
+    /// Lignes gérées laissées affichées faute d'état de VS Code fiable ([`Cible::fiable`]).
+    pub non_rangees: usize,
+    /// Dossiers dont l'état de VS Code est illisible ou introuvable.
+    pub sources_incompletes: usize,
     pub sauvegarde: Option<PathBuf>,
 }
 
 impl RapportSynchro {
-    fn depuis(issue: IssueSynchro, plan: Option<&Plan>) -> RapportSynchro {
+    pub fn depuis(issue: IssueSynchro, plan: Option<&Plan>) -> RapportSynchro {
         let (d, i, r) = plan.map(Plan::compter).unwrap_or_default();
         RapportSynchro {
             issue,
@@ -755,6 +833,8 @@ impl RapportSynchro {
             rearchivees: r,
             ecarts: plan.map(|p| p.ecarts.clone()).unwrap_or_default(),
             rendues: plan.map(|p| p.rendre.len()).unwrap_or(0),
+            non_rangees: plan.map(|p| p.non_rangees).unwrap_or(0),
+            sources_incompletes: plan.map(|p| p.sources_incompletes).unwrap_or(0),
             sauvegarde: None,
         }
     }
@@ -795,14 +875,27 @@ impl RapportSynchro {
         };
         let avec_ecarts = |s: String| {
             let e = ecarts();
-            if e.is_empty() {
+            let s = if e.is_empty() {
                 s
             } else {
                 format!("{s} ({e})")
+            };
+            // état de VS Code illisible ou introuvable : rien n'a été rangé pour ces dossiers
+            if self.non_rangees > 0 {
+                format!(
+                    "{s} ; {} non rangée(s) : état de VS Code illisible ou introuvable",
+                    self.non_rangees
+                )
+            } else {
+                s
             }
         };
         match &self.issue {
             IssueSynchro::Ecrite => avec_ecarts(format!("Zed : {}", changements())),
+            IssueSynchro::AJour if self.voulues == 0 && self.sources_incompletes > 0 => avec_ecarts(
+                "Zed : état de VS Code illisible ou introuvable pour ce dossier, rien n'est rangé"
+                    .into(),
+            ),
             IssueSynchro::AJour if self.voulues == 0 => {
                 "Zed : aucune conversation ouverte dans VS Code pour ce dossier".into()
             }
@@ -839,9 +932,75 @@ pub struct Parametres<'a> {
     /// Données de Session Dock (registre et sauvegardes).
     pub donnees: &'a Path,
     pub simulation: bool,
-    /// Un processus Zed tourne-t-il ? (consulté avant la sauvegarde et juste avant d'écrire)
-    pub zed_tourne: &'a dyn Fn() -> bool,
+    /// Un processus Zed tourne-t-il ? (consulté avant la sauvegarde et juste avant d'écrire ;
+    /// `None` : liste des processus illisible, donc écriture refusée)
+    pub zed_tourne: &'a dyn Fn() -> Option<bool>,
     pub maintenant: DateTime<Utc>,
+    /// Attente maximale du verrou de la synchro (une autre synchro en cours : interface, CLI).
+    pub attente_verrou: Duration,
+}
+
+/// Liste des processus illisible : impossible de savoir si Zed est fermé, donc rien n'est écrit.
+const PROCESSUS_ILLISIBLES: &str =
+    "liste des processus illisible : Zed est peut-être ouvert, rien n'est écrit";
+
+/// Verrou de la synchro (dans les données de Session Dock) : deux synchros (interface et ligne de
+/// commande) ne lisent ni n'écrivent jamais le registre et la base en même temps.
+pub const NOM_VERROU: &str = "zed-synchro.verrou";
+
+/// Verrou tenu tant que la valeur vit. Sous Windows : fichier ouvert sans partage (`share_mode(0)`),
+/// que le système libère avec le processus (jamais de verrou orphelin à reprendre).
+pub struct Verrou {
+    _f: fs::File,
+    #[cfg(not(windows))]
+    chemin: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Drop for Verrou {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.chemin);
+    }
+}
+
+/// Prend le verrou, en réessayant toutes les 100 ms pendant au plus `attente`.
+pub fn verrouiller(donnees: &Path, attente: Duration) -> Result<Verrou, String> {
+    fs::create_dir_all(donnees).map_err(|e| format!("données de Session Dock ({e})"))?;
+    let chemin = donnees.join(NOM_VERROU);
+    let t0 = std::time::Instant::now();
+    loop {
+        #[cfg(windows)]
+        let essai = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&chemin)
+        };
+        #[cfg(not(windows))]
+        let essai = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&chemin);
+        match essai {
+            Ok(f) => {
+                return Ok(Verrou {
+                    _f: f,
+                    #[cfg(not(windows))]
+                    chemin,
+                });
+            }
+            Err(_) if t0.elapsed() < attente => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                return Err(format!(
+                    "une autre synchro Zed est en cours (verrou {NOM_VERROU} : {e})"
+                ));
+            }
+        }
+    }
 }
 
 fn appliquer_au_registre(
@@ -897,13 +1056,20 @@ fn retirer_du_registre(reg: &mut RegistreBase, plan: &Plan) {
 
 /// Synchro des `cibles` dans la base `p.base`.
 ///
-/// 1. Base et registre lus, schéma contrôlé, plan établi en lecture seule (Zed peut tourner).
-/// 2. Rien à changer, simulation, ou Zed ouvert : rien n'est écrit dans la base (le registre note
-///    seulement les fils repris par l'utilisateur, sauf en simulation).
+/// 0. Verrou de la synchro ([`verrouiller`]), tenu jusqu'à la fin.
+/// 1. Base et registre lus, schéma contrôlé, toute la table relue comme Zed la lit ([`illisibles_par_zed`] :
+///    une ligne illisible → refus), plan établi en lecture seule (Zed peut tourner).
+/// 2. Rien à changer, simulation, Zed ouvert ou liste des processus illisible : rien n'est écrit dans
+///    la base (le registre note seulement les fils repris par l'utilisateur, sauf en simulation).
 /// 3. Sinon : sauvegarde des fichiers de la base, Zed toujours fermé, transaction `IMMEDIATE`,
-///    schéma recontrôlé, lignes relues, plan refait, opérations appliquées et relues, validation,
-///    puis registre écrit.
+///    schéma et table recontrôlés, lignes relues, plan refait, opérations appliquées et relues,
+///    validation, puis registre écrit.
 pub fn synchroniser(p: &Parametres<'_>, cibles: &[Cible]) -> RapportSynchro {
+    // registre et base lus puis écrits sous le même verrou, du début à la fin
+    let _verrou = match verrouiller(p.donnees, p.attente_verrou) {
+        Ok(v) => v,
+        Err(e) => return RapportSynchro::depuis(IssueSynchro::Refus(e), None),
+    };
     let chemin_reg = p.donnees.join(NOM_REGISTRE);
     let mut registre = match lire_registre(&chemin_reg) {
         Ok(r) => r,
@@ -919,6 +1085,7 @@ pub fn synchroniser(p: &Parametres<'_>, cibles: &[Cible]) -> RapportSynchro {
     let le = date_zed(p.maintenant);
     let lecture = ouvrir(p.base, false).and_then(|c| {
         verifier_schema(&c)?;
+        table_lisible(&c)?;
         lire_lignes(&c)
     });
     let lignes = match lecture {
@@ -945,9 +1112,18 @@ pub fn synchroniser(p: &Parametres<'_>, cibles: &[Cible]) -> RapportSynchro {
         };
         return RapportSynchro::depuis(issue, Some(&plan));
     }
-    if (p.zed_tourne)() {
-        let _ = noter_rendus(&mut registre, &plan);
-        return RapportSynchro::depuis(IssueSynchro::ZedOuvert, Some(&plan));
+    match (p.zed_tourne)() {
+        Some(false) => {}
+        Some(true) => {
+            let _ = noter_rendus(&mut registre, &plan);
+            return RapportSynchro::depuis(IssueSynchro::ZedOuvert, Some(&plan));
+        }
+        None => {
+            return RapportSynchro::depuis(
+                IssueSynchro::Refus(PROCESSUS_ILLISIBLES.into()),
+                Some(&plan),
+            );
+        }
     }
     let sauvegarde = match sauvegarder(p.base, &p.donnees.join(DOSSIER_SAUVEGARDES), p.maintenant) {
         Ok(d) => d,
@@ -963,8 +1139,13 @@ pub fn synchroniser(p: &Parametres<'_>, cibles: &[Cible]) -> RapportSynchro {
         r.sauvegarde = Some(sauvegarde.clone());
         r
     };
-    if (p.zed_tourne)() {
-        let mut r = RapportSynchro::depuis(IssueSynchro::ZedOuvert, Some(&plan));
+    let tourne = (p.zed_tourne)();
+    if tourne != Some(false) {
+        let issue = match tourne {
+            Some(true) => IssueSynchro::ZedOuvert,
+            _ => IssueSynchro::Refus(PROCESSUS_ILLISIBLES.into()),
+        };
+        let mut r = RapportSynchro::depuis(issue, Some(&plan));
         r.sauvegarde = Some(sauvegarde.clone());
         return r;
     }
@@ -977,6 +1158,7 @@ pub fn synchroniser(p: &Parametres<'_>, cibles: &[Cible]) -> RapportSynchro {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("base de Zed occupée ({e})"))?;
         verifier_schema(&tx)?;
+        table_lisible(&tx)?;
         let lignes = lire_lignes(&tx)?;
         let plan = planifier(&lignes, cibles, &reg_base, p.maintenant);
         let interactions = appliquer(&tx, &plan)?;
@@ -1100,6 +1282,7 @@ mod tests {
         Cible {
             dossier: dossier.into(),
             voulues: ids.iter().map(|i| voulue(i, Some(true))).collect(),
+            fiable: true,
         }
     }
 
@@ -1128,7 +1311,12 @@ mod tests {
     }
 
     fn synchro(b: &Banc, cibles: &[Cible], zed: bool) -> RapportSynchro {
-        let tourne = move || zed;
+        synchro_avec(b, cibles, Some(zed))
+    }
+
+    /// `tourne` : réponse du contrôle des processus (`None` : liste illisible).
+    fn synchro_avec(b: &Banc, cibles: &[Cible], tourne: Option<bool>) -> RapportSynchro {
+        let tourne = move || tourne;
         synchroniser(
             &Parametres {
                 base: &b.base,
@@ -1136,6 +1324,7 @@ mod tests {
                 simulation: false,
                 zed_tourne: &tourne,
                 maintenant: maintenant(),
+                attente_verrou: Duration::from_millis(300),
             },
             cibles,
         )
@@ -1328,8 +1517,9 @@ mod tests {
                 base: &b.base,
                 donnees: &b.donnees,
                 simulation: true,
-                zed_tourne: &|| false,
+                zed_tourne: &|| Some(false),
                 maintenant: maintenant(),
+                attente_verrou: Duration::from_millis(300),
             },
             &[cible(D1, &[S1, S5])],
         );
@@ -1398,18 +1588,34 @@ mod tests {
     fn ligne_invalide_annule_tout() {
         let b = banc();
         let avant = etat(&b);
-        // une ligne visée porte une date que Zed ne lirait pas : la relecture échoue, tout est annulé
-        let c = Connection::open(&b.base).unwrap();
+        // une ligne visée porte une date que Zed ne lirait pas
+        let mut c = Connection::open(&b.base).unwrap();
         c.execute(
             "UPDATE sidebar_threads SET updated_at = 'pas une date' WHERE session_id = ?1",
             [S1],
         )
         .unwrap();
-        drop(c);
+        // par la synchro : refus avant toute écriture (table illisible par Zed)
         let r = synchro(&b, &[cible(D1, &[S1, S2])], false);
-        assert!(matches!(r.issue, IssueSynchro::Echec(_)), "{r:?}");
-        assert!(r.message().contains("inchangée"));
-        // rien n'a été écrit (S2, valide, est restée archivée : une seule transaction)
+        assert!(
+            matches!(&r.issue, IssueSynchro::Refus(m) if m.contains("illisible")),
+            "{r:?}"
+        );
+        // au cœur de l'écriture (défense en profondeur) : la relecture d'une ligne touchée échoue et
+        // la transaction entière est annulée, S2 comprise
+        let lignes = lire_lignes(&c).unwrap();
+        let plan = planifier(
+            &lignes,
+            &[cible(D1, &[S2, S1])],
+            &RegistreBase::default(),
+            maintenant(),
+        );
+        assert_eq!(plan.compter(), (2, 0, 0));
+        let tx = c.transaction().unwrap();
+        let e = appliquer(&tx, &plan).unwrap_err();
+        assert!(e.contains("annulée"), "{e}");
+        drop(tx);
+        drop(c);
         let mut apres = etat(&b);
         apres.sort();
         assert_eq!(apres, avant);
@@ -1425,8 +1631,9 @@ mod tests {
                 base: &base,
                 donnees: t.path(),
                 simulation: false,
-                zed_tourne: &|| false,
+                zed_tourne: &|| Some(false),
                 maintenant: maintenant(),
+                attente_verrou: Duration::from_millis(300),
             },
             &[cible(D1, &[S1])],
         );
@@ -1466,10 +1673,123 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         noms.sort();
-        assert_eq!(noms.len(), SAUVEGARDES_GARDEES + 1);
+        // la toute première (état d'avant la première synchro), les 8 dernières, et le dossier étranger
+        assert_eq!(noms.len(), 1 + SAUVEGARDES_GARDEES + 1);
         assert!(noms.contains(&"autre".to_string()));
-        assert_eq!(noms[0], "20261201-100003-000");
-        assert!(dossier.join(&noms[0]).join("db.sqlite-wal").is_file());
+        assert_eq!(noms[0], "20261201-100000-000");
+        assert_eq!(noms[1], "20261201-100003-000");
+        assert!(dossier.join(&noms[1]).join("db.sqlite-wal").is_file());
+    }
+
+    #[test]
+    fn archivee_apres_usage_dans_zed_jamais_desarchivee() {
+        let b = banc();
+        // S1 utilisée dans Zed puis archivée par l'utilisateur (l'import laisse interacted_at à NULL)
+        Connection::open(&b.base)
+            .unwrap()
+            .execute(
+                "UPDATE sidebar_threads SET interacted_at = '2026-11-30T13:00:00+00:00' WHERE session_id = ?1",
+                [S1],
+            )
+            .unwrap();
+        let r = synchro(&b, &[cible(D1, &[S1, S2])], false);
+        assert_eq!(r.issue, IssueSynchro::Ecrite);
+        assert_eq!(r.desarchivees, 1, "seule S2, importée, est désarchivée");
+        assert_eq!(r.ecarts.get(&Ecart::ArchiveeParVous), Some(&1));
+        assert!(archivee(&b, S1) && !archivee(&b, S2));
+        assert!(
+            r.message().contains("archivées dans Zed par vous"),
+            "{}",
+            r.message()
+        );
+    }
+
+    #[test]
+    fn etat_vscode_illisible_rien_rearchive() {
+        let b = banc();
+        synchro(&b, &[cible(D1, &[S1, S2])], false);
+        // état de VS Code du dossier illisible (ou espace introuvable) : liste vide mais non fiable
+        let mut c = cible(D1, &[]);
+        c.fiable = false;
+        let r = synchro(&b, &[c.clone()], false);
+        assert_eq!(r.issue, IssueSynchro::AJour, "{}", r.message());
+        assert_eq!((r.rearchivees, r.non_rangees), (0, 2));
+        assert!(!archivee(&b, S1) && !archivee(&b, S2));
+        assert!(
+            r.message().contains("illisible ou introuvable"),
+            "{}",
+            r.message()
+        );
+        // une session vivante reste affichable même sans état lisible ; le reste n'est pas rangé
+        c.voulues.push(voulue(S1, Some(true)));
+        let r = synchro(&b, &[c], false);
+        assert_eq!((r.rearchivees, r.non_rangees), (0, 1));
+        // état relu : rangement normal
+        let r = synchro(&b, &[cible(D1, &[])], false);
+        assert_eq!(r.rearchivees, 2);
+    }
+
+    #[test]
+    fn ligne_illisible_ailleurs_refus_sans_ecrire() {
+        let b = banc();
+        // ligne d'un autre dossier, non visée, que Zed ne lirait pas : toute la barre serait vide
+        Connection::open(&b.base)
+            .unwrap()
+            .execute(
+                "UPDATE sidebar_threads SET updated_at = 'pas une date' WHERE session_id = ?1",
+                [S3],
+            )
+            .unwrap();
+        let r = synchro(&b, &[cible(D1, &[S1])], false);
+        assert!(
+            matches!(&r.issue, IssueSynchro::Refus(m) if m.contains("illisible")),
+            "{r:?}"
+        );
+        assert!(archivee(&b, S1));
+        assert!(!b.donnees.join(DOSSIER_SAUVEGARDES).exists());
+        // identifiant de 15 octets : illisible aussi
+        let c = Connection::open(&b.base).unwrap();
+        c.execute(
+            "UPDATE sidebar_threads SET updated_at = '2026-11-30T12:00:00+00:00' WHERE session_id = ?1",
+            [S3],
+        )
+        .unwrap();
+        assert_eq!(illisibles_par_zed(&c), Ok(0));
+        c.execute(
+            "UPDATE sidebar_threads SET thread_id = zeroblob(15) WHERE session_id = ?1",
+            [S3],
+        )
+        .unwrap();
+        assert_eq!(illisibles_par_zed(&c), Ok(1));
+    }
+
+    #[test]
+    fn deux_synchros_jamais_en_meme_temps() {
+        let b = banc();
+        let tenu = verrouiller(&b.donnees, Duration::from_millis(100)).unwrap();
+        let r = synchro(&b, &[cible(D1, &[S1])], false);
+        assert!(
+            matches!(&r.issue, IssueSynchro::Refus(m) if m.contains("en cours")),
+            "{r:?}"
+        );
+        assert!(archivee(&b, S1));
+        drop(tenu);
+        let r = synchro(&b, &[cible(D1, &[S1])], false);
+        assert_eq!(r.issue, IssueSynchro::Ecrite);
+    }
+
+    #[test]
+    fn processus_illisibles_rien_ecrit() {
+        let b = banc();
+        let avant = fs::read(&b.base).unwrap();
+        let r = synchro_avec(&b, &[cible(D1, &[S1])], None);
+        assert!(
+            matches!(&r.issue, IssueSynchro::Refus(m) if m.contains("processus")),
+            "{r:?}"
+        );
+        assert!(archivee(&b, S1));
+        assert_eq!(fs::read(&b.base).unwrap(), avant);
+        assert!(!b.donnees.join(DOSSIER_SAUVEGARDES).exists());
     }
 
     #[test]

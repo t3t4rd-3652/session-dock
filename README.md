@@ -138,37 +138,53 @@ in Zed's threads sidebar:
 - **Shown in Zed**: each of those conversations is unarchived in Zed; one missing from Zed (started
   after your last import) is added the way *Import Threads* adds it.
 - **Put back**: a conversation that Session Dock itself showed, and that is no longer open in VS Code,
-  is archived again (still in Zed's history; nothing is ever deleted).
-- **Yours stay yours**: threads you unarchived yourself are never touched; a thread Session Dock
-  showed and that you then archived, deleted or used (sent a message) in Zed is never touched again;
-  threads of other agents or of other folders are never touched. Session Dock records what it did in
+  is archived again (still in Zed's history; nothing is ever deleted). This happens only when VS Code's
+  state for that folder was found and read: if it is unreadable, locked, or missing, nothing is put
+  back and the message says so (*non rangée(s) : état de VS Code illisible ou introuvable*).
+- **Which folders**: the folder being opened, plus every folder whose threads Session Dock already
+  manages (Zed may reopen them in the same threads sidebar). Other folders that Zed restores by itself
+  are not synced.
+- **Yours stay yours**: threads you unarchived yourself are never touched; a thread you used in Zed
+  (sent a message) and then archived is never unarchived; a thread Session Dock showed and that you
+  then archived, deleted or used in Zed is never touched again; threads of other agents or of other
+  folders are never touched. Session Dock records what it did in
   `%LOCALAPPDATA%\session-dock\donnees\zed-synchro.json`.
 
 This writes into Zed's internal database (`%LOCALAPPDATA%\Zed\db\0-stable\db.sqlite`, table
 `sidebar_threads`): Zed has no official way to do it. Safeguards:
 
 - **Only while Zed is closed.** Zed loads that table once at start-up and rewrites rows from memory, so
-  a change made while it runs would be lost. If any Zed process is running, nothing is written: the
-  folder still opens, and the message says the conversations were not synced (close Zed, then open the
-  folder again from Session Dock).
+  a change made while it runs would be lost. If any Zed process is running, or if the list of running
+  programs cannot be read, nothing is written: the folder still opens, and the message says the
+  conversations were not synced (close Zed, then open the folder again from Session Dock).
 - The table layout must be exactly the one of Zed 1.33 (columns and migration number); otherwise nothing
-  is written (*synchro Zed refusée*).
+  is written (*synchro Zed refusée*). The whole table is also read the way Zed reads it: if any row
+  (of any folder) is already unreadable for Zed, Zed's threads sidebar cannot show anything, and nothing
+  is written either.
 - Before each write, `db.sqlite` (and its `-wal`, `-shm`) is copied to
-  `%LOCALAPPDATA%\session-dock\donnees\sauvegardes-zed\<date>\` (the 8 latest are kept). To undo, close
-  Zed and copy those files back into `%LOCALAPPDATA%\Zed\db\0-stable\`.
-- One transaction; every written row is read back and checked the way Zed reads it, otherwise nothing
-  is written. Running the sync twice changes nothing the second time.
+  `%LOCALAPPDATA%\session-dock\donnees\sauvegardes-zed\<date>\` (the very first copy, taken before the
+  first sync, and the 8 latest are kept). To undo, close Zed and copy those files back into
+  `%LOCALAPPDATA%\Zed\db\0-stable\`.
+- One sync at a time (a lock file next to the record, `zed-synchro.verrou`); one transaction; every
+  written row is read back and checked the way Zed reads it, otherwise nothing is written. Running the
+  sync twice changes nothing the second time.
 
 `session-dock synchro-zed --simulation [--dossier D]` shows what would change, without writing.
 
 A conversation still running in VS Code (or a terminal) is shown in Zed too, and the message counts it
 (*encore ouverte(s) ailleurs*): close it there before clicking it in Zed, otherwise two programs would
-write the same conversation (Zed also reopens at start-up the last active thread of a folder). Threads
-that *Import Threads* archived cannot be told apart from threads you archived yourself before Session
-Dock first showed them: such a thread is shown again while its tab stays open in VS Code.
+write the same conversation (Zed also reopens at start-up the last active thread of a folder). An
+archived thread that was never used in Zed looks the same whether *Import Threads* archived it or you
+did (*Import Threads* never records a use): if you archived such a thread yourself, it is shown again
+while its tab stays open in VS Code. A thread you used in Zed before archiving it is left archived.
 
 Limits:
 
+- The sync runs only when Session Dock opens the folder (its Zed buttons, `ouvrir --zed`, `reprendre
+  --zed`) or on `session-dock synchro-zed`; opening the folder from Zed itself syncs nothing.
+- Zed shows the threads of a folder only while its threads sidebar is open and the folder's group is
+  expanded (a collapsed group loads no threads): if the sidebar is closed, open it (threads icon, bottom
+  left).
 - The Zed button is disabled while the conversation is open elsewhere (VS Code, a terminal): Zed's
   *Claude Agent* would otherwise write the same conversation as the other program.
 - Projects in WSL are not supported in Zed (Zed's *Claude Agent* reads the Windows `~/.claude`).
@@ -308,7 +324,8 @@ fils (*Show Thread History*, puis *Import Threads* la première fois). Avant d'o
 Zed, Session Dock range dans la barre des fils de Zed les conversations qui étaient ouvertes dans VS Code
 pour ce dossier, et seulement elles (comme VS Code rouvre ses onglets) : il écrit pour cela dans la base
 interne de Zed, seulement Zed fermé, après une sauvegarde, sans jamais toucher aux fils que vous gérez
-dans Zed (`session-dock synchro-zed --simulation` montre le plan sans rien écrire). L'interface est en
+dans Zed (`session-dock synchro-zed --simulation` montre le plan sans rien écrire). La synchro ne passe
+que si Session Dock ouvre le dossier, et un groupe replié de la barre des fils n'affiche pas ses fils. L'interface est en
 français. Installation : `scripts\installer.ps1` (simulation par défaut, `-Executer` pour agir). Le
 compagnon VS Code publie l'état de repos de chaque fenêtre et ne la ferme que sur demande vérifiée.
 Aucune donnée de Claude ni de VS Code n'est modifiée.
