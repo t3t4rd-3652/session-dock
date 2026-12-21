@@ -161,6 +161,12 @@ This writes into Zed's internal database (`%LOCALAPPDATA%\Zed\db\0-stable\db.sql
 
 `session-dock synchro-zed --simulation [--dossier D]` shows what would change, without writing.
 
+A conversation still running in VS Code (or a terminal) is shown in Zed too, and the message counts it
+(*encore ouverte(s) ailleurs*): close it there before clicking it in Zed, otherwise two programs would
+write the same conversation (Zed also reopens at start-up the last active thread of a folder). Threads
+that *Import Threads* archived cannot be told apart from threads you archived yourself before Session
+Dock first showed them: such a thread is shown again while its tab stays open in VS Code.
+
 Limits:
 
 - The Zed button is disabled while the conversation is open elsewhere (VS Code, a terminal): Zed's

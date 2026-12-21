@@ -445,6 +445,16 @@ fn fichier_transcription(racine_claude: &Path, id: &str) -> Option<std::path::Pa
         .find(|p| p.is_file())
 }
 
+/// La session est-elle tenue par un processus `claude` vivant (catalogue : état « ouverte ») ?
+fn session_vivante(vue: Option<&Vue>, id: &str) -> bool {
+    vue.is_some_and(|v| {
+        v.projets
+            .iter()
+            .flat_map(|p| p.sessions.iter())
+            .any(|s| s.s.session_id.eq_ignore_ascii_case(id) && s.s.etat == EtatSession::Ouverte)
+    })
+}
+
 /// Sessions ouvertes dans VS Code pour `dossier` : onglets Claude de l'état de l'espace de travail
 /// (ce que VS Code rouvrirait) et sessions vivantes de ses fenêtres. Titre et dernière activité : du
 /// catalogue ; transcription : relevée sur le disque.
@@ -581,6 +591,20 @@ pub fn synchroniser_zed(
         maintenant: Utc::now(),
     };
     let rapport = zed_synchro::synchroniser(&p, &cibles);
+    // Une session affichée dans Zed mais encore tenue par un `claude` vivant (VS Code, terminal) :
+    // la rouvrir dans Zed ferait écrire la même conversation par deux programmes (et Zed rouvre au
+    // démarrage le dernier fil actif d'un espace s'il n'est pas archivé). On le dit.
+    let ouvertes = cibles
+        .iter()
+        .flat_map(|c| c.voulues.iter())
+        .filter(|v| session_vivante(vue, &v.id))
+        .count();
+    if ouvertes > 0 && matches!(rapport.issue, IssueSynchro::Ecrite | IssueSynchro::AJour) {
+        notes.push(format!(
+            "{ouvertes} encore ouverte(s) ailleurs (VS Code, terminal) : fermez-la(les) avant de \
+             la(les) reprendre dans Zed"
+        ));
+    }
     notes.dedup();
     SynchroZed {
         rapport,
